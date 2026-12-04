@@ -199,9 +199,28 @@ def _parse_args(argv=None):
         metavar="MINUTES",
         help="ask for confirmation, then shut down when the device and download queue are idle",
     )
+    parser.add_argument(
+        "-q",
+        "--queue",
+        action="store_true",
+        help="instead of running the server, display a short overview of the current queue and exit",
+    )
+    
+    
     args = parser.parse_args(argv)
     if args.shutdown_on_idle is not None and args.shutdown_on_idle <= 0:
         parser.error("--shutdown_on_idle must be greater than zero")
+        
+    if args.queue:
+        # display queue and exit
+        try:
+            queued = db.get_queued()
+            print(f"Current queue ({len(queued)} items):")
+            for url in queued:
+                print(" -", url)
+        except Exception as e:
+            print("Failed to retrieve queue:", e)
+        sys.exit(0)
     return args
 
 
@@ -433,6 +452,7 @@ async def debug_db():
 
 
 if __name__ == "__main__":
+    args = _parse_args()
     _configure_shutdown_on_idle()
     signal.signal(signal.SIGINT, _shutdown_handler)
     signal.signal(signal.SIGTERM, _shutdown_handler)

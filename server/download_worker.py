@@ -70,8 +70,13 @@ _SAMPLE_MIN_SECONDS = 3.0
 _PROGRESS_KEYS = {"frame", "fps", "bitrate", "total_size", "out_time_us", "out_time_ms", "out_time",
                   "dup_frames", "drop_frames", "speed", "progress"}
 _WARNED_CONFIG = set()
- 
 
+def tout(*msg, **kwargs) -> None:
+    """
+    Print Message acording to set preferences
+    """
+    if not config_module.CONFIG.get("simple_progress", False):
+        print(*msg, **kwargs, flush=True)
 
 def _build_ytdlp_auth_args(config, silence="quiet"):
     """
@@ -88,11 +93,11 @@ def _build_ytdlp_auth_args(config, silence="quiet"):
       - "browser": Suppresses everything but browser-related output.
     """
 
-    def print_debug(msg, level="all"):
+    def print_debug(*msg, level="all"):
         # Determines whether the message should be printed based on silence level.
         levels = {"all": 5, "quiet": 3, "not-js": 1, "browser": 1}
         if levels.get(level, 0) >= levels.get(silence, 0):
-            print(msg)
+            print(*msg)
 
     args = []
 
@@ -962,8 +967,12 @@ def _resolve_frame_rate(stream, config):
     source_rate = _source_frame_rate(stream)
     maximum = _config_number(config, "max_video_fps", 0.0, float, 0.0)
     if maximum <= 0 or source_rate is None:
+        if maximum <= 0:
+            tout(MARKER_ENCODE, "Could not resolve target frame rate: Target ({maximum}) is not positive. Using source frame rate ({source_rate}).")
+        if source_rate is None:
+            tout(MARKER_ENCODE, "Could not resolve source frame rate. Using target frame rate ({maximum}).")
         return source_rate
-    return f"{min(float(source_rate), maximum):.6f}".rstrip("0").rstrip(".")
+    return float(f"{min(float(source_rate), maximum):.6f}".rstrip("0").rstrip("."))
 
 
 def _video_frame_count(stream):
@@ -1257,7 +1266,7 @@ def _print_attempts(rows):
     if not rows:
         return
     labels = {"sample": "CRF search (estimate)", "full": "full encode", "partial": "stopped early (proj.)"}
-    print(f"{MARKER_ENCODE} Attempts:")
+    tout(f"{MARKER_ENCODE} Attempts:")
     print(f"  {'step':<22}{'CRF':>4}  {'size':>10}  {'of source':>9}  {'time':>10}")
     for kind, crf, size, ratio, wall in rows:
         print(f"  {labels[kind]:<22}{crf:>4}  {_format_bytes(size):>10}  {ratio:>9.0%}  {_format_duration(wall):>10}")
@@ -1433,7 +1442,7 @@ async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, to
                                       f"(limit {limit_ratio:.0%}).")
 
         next_crf = min(max(math.ceil(model.crf_for(goal) - 1e-9), crf + 1), max_crf)
-        print(f"{MARKER_ENCODE} Not smaller than the source; next try at CRF {next_crf} (calibrated with the real result).")
+        tout(f"{MARKER_ENCODE} Not smaller than the source; next try at CRF {next_crf} (calibrated with the real result).")
         crf = next_crf
 
 
@@ -1469,11 +1478,19 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
     frame_rate = _resolve_frame_rate(video_stream, config)
  
     # SponsorBlock marks -> ranges to cut -> inverted into ranges to keep
-    cuts = _merge_ranges(
-        (float(c["start_time"]), float(c["end_time"]))
-        for c in chapters
-        if (c.get("tags") or {}).get("title", "").startswith(_SB_CHAPTER_PREFIX)
-    )
+    chapter_ranges = []
+    for chapter in chapters:
+        tags = chapter.get("tags") or {}
+        title = tags.get("title", "")
+        if not title.startswith(_SB_CHAPTER_PREFIX.rstrip()):
+            continue
+        start_time = float(chapter["start_time"])
+        end_time = float(chapter["end_time"])
+        chapter_ranges.append((start_time, end_time))
+    cuts = _merge_ranges(chapter_ranges)
+    
+    tout(f"{MARKER_ENCODE} SponsorBlock: {len(cuts)} segment(s) marked for removal.")
+    tout(f"{MARKER_ENCODE} {chapters}")
     keep, cursor = [], 0.0
     for start, end in cuts:
         if start - cursor > 0.05:
@@ -1482,7 +1499,7 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
     if duration - cursor > 0.05:
         keep.append((cursor, duration))
     if not keep:
-        print(f"[SPONSORBLOCK] Whole video is marked as removable; ignoring the marks for {path.name}.")
+        tout(f"{MARKER_ENCODE} Whole video is marked as removable; ignoring the marks for {path.name}.")
         keep = [(0.0, duration)]
     output_duration = sum(b - a for a, b in keep)
     if frame_rate is not None:
@@ -1523,13 +1540,13 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
     print(f"{MARKER_SOURCE} {video_stream.get('codec_name', '?')} {video_stream.get('width', '?')}x{video_stream.get('height', '?')}"
           f" @ {frame_rate or '?'} fps | {_format_bytes(source_size)} = "
           f"{source_size * 8 / duration / 1e6 if duration > 0 else 0:.2f} Mb/s overall | {duration / 60:.1f} min")
-    print(f"{MARKER_ENCODE} Cutting {len(cuts)} segment(s) | Kept ranges: {len(keep)} | Output duration: {output_duration:.2f}s")
+    tout(f"{MARKER_ENCODE} Cutting {len(cuts)} segment(s) | Kept ranges: {len(keep)} | Output duration: {output_duration:.2f}s")
  
     try:
         with tempfile.TemporaryDirectory(prefix="ytpost_") as tmp:
             workdir = Path(tmp)
             prepare_started = time.monotonic()
-            print(f"{MARKER_ENCODE} Preparing subtitles, chapters and loudness measurement...")
+            tout(f"{MARKER_ENCODE} Preparing subtitles, chapters and loudness measurement...")
  
             # Subtitles: extract each track, shift its cues, feed it back in as an extra input
             sub_inputs = []
@@ -1541,7 +1558,7 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
                     "-map", f"0:{st['index']}", "-c:s", "srt", str(raw),
                 ])
                 if rc != 0:
-                    print(f"{MARKER_ENCODE} Could not extract subtitle stream {st['index']}; skipping it: {err.strip()[-200:]}")
+                    tout(f"{MARKER_ENCODE} Could not extract subtitle stream {st['index']}; skipping it: {err.strip()[-200:]}")
                     continue
                 shifted = _shift_srt(raw.read_text(encoding="utf-8-sig", errors="replace"), keep)
                 raw.write_text(shifted, encoding="utf-8")
@@ -1580,11 +1597,11 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
                         f":offset={stats['target_offset']}:linear=true,aresample=48000"
                     )
                 except (AttributeError, KeyError, ValueError):
-                    print(f"{MARKER_NORMALIZE} Could not read the loudness measurement; using single-pass loudnorm.")
+                    tout(f"{MARKER_NORMALIZE} Could not read the loudness measurement; using single-pass loudnorm.")
                     audio_filter = f"loudnorm={target},aresample=48000"
             else:
                 audio_filter = "aresample=48000"
-            print(f"{MARKER_ENCODE} Preparation took {_format_duration(time.monotonic() - prepare_started)}.")
+            tout(f"{MARKER_ENCODE} Preparation took {_format_duration(time.monotonic() - prepare_started)}.")
  
             # The graph goes through a file so long segment lists can't hit the command-line limit
             script_path = workdir / "graph.txt"
@@ -1649,7 +1666,7 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
                 out_path=out_path, total_frames=total_frames,
             )
             if outcome == "accepted":
-                print(f"{MARKER_ENCODE} Accepted - {message}")
+                tout(f"{MARKER_ENCODE} Accepted - {message}")
                 return out_path
 
             # No acceptable encode exists.
@@ -1657,7 +1674,7 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
             if outcome == "rejected" and _resolve_on_size_fail(config) == "fail":
                 raise RuntimeError(f"FFmpeg could not encode {path.name} without increasing size: {message}")
             if outcome == "search_only":
-                print(f"{MARKER_ENCODE} {message} Keeping the download unchanged.")
+                tout(f"{MARKER_ENCODE} {message} Keeping the download unchanged.")
             else:
                 print(f"\033[33m{MARKER_ENCODE} {message} Keeping the download unchanged "
                       f"(no SponsorBlock cut, no loudness normalisation).\033[0m")
@@ -1922,7 +1939,7 @@ async def _download_async(url, database, title, config=None, auth_args=None):
  
         encoded_size = encoded.stat().st_size
         saved_bytes += max(0, source_size - encoded_size)
-        print(f"{MARKER_ENCODE} {_format_bytes(source_size)} -> {_format_bytes(encoded_size)} "
+        tout(f"{MARKER_ENCODE} {_format_bytes(source_size)} -> {_format_bytes(encoded_size)} "
               f"({encoded_size / max(source_size, 1):.0%} of the download)")
  
         shutil.move(str(encoded), str(final))

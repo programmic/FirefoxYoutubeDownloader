@@ -2,13 +2,13 @@
 host = "127.0.0.1"
 port = 8765
 show_config_on_startup = true
+progress = true # Show yt-dlp progress on one continuously updated terminal line.
+ytdlp_verbal = true # Enable verbose yt-dlp output for debugging.
+simple_progress = false # Cuts a good part of terminal output
 
 # Queue and download behavior.
 download_timeout = 0 # Seconds per video; 0 = no limit (H1).
 max_concurrent_downloads = 1
-mark_watched = false # Not yet implemented.
-progress = true # Show yt-dlp progress on one continuously updated terminal line.
-ytdlp_verbal = false # Enable verbose yt-dlp output for debugging.
 
 # Authentication and cookies.
 browser_name = "firefox"
@@ -17,10 +17,6 @@ cookies_from_browser = true
 
 # Video and audio format selection.
 max_resolution = "1920x1080" # Height (1080), yt format (1920p), or resolution (1920x1080).
-p_acodec = "mp4a"
-p_vcodec = "hvec"
-preferred_audio_container = "opus" # Not yet used by the current worker.
-preferred_video_container = ["mp4", "webm", "mkv"]
 
 # Final encode: one ffmpeg pass performs the SponsorBlock cut, loudnorm,
 # and compression.
@@ -39,8 +35,6 @@ compress = true
 ffmpeg_threads = 0 # 0 lets FFmpeg use the available CPU; set a positive value to cap it.
 merge_final = true
 normalize_audio = -16 # LUFS (-30..-5). Remove the key to disable.
-recode_video = false # yt-dlp must not re-encode; the final pass does that.
-remux_video = false
 video_codec = "hevc" # "av1" | "hevc" | "h264".
 video_pixel_format = "yuv420p" # "yuv420p10le" = 10-bit | "yuv420p" = 8-bit.
 video_crf = 25 # AV1 ~30-34, HEVC ~24-28, H.264 ~21-24; lower = bigger/better. Your preferred quality: kept whenever the result is smaller than the download.
@@ -80,10 +74,10 @@ print_command = false
 # Optional extra allowed Origins, e.g. if the extension sends from a content script.
 # allowed_origins = ["https://www.youtube.com"]
 
-# External tools.
+# External tools. For data security reasons, will also resolve aliases from .env: By inputting .env/<path> here, it will be replaced with the actual path from the .env file.
 ffmpeg_loc = ".env/FFMPEG"
 ffprobe_loc = ".env/FFPROBE"
 js_runtime_loc = ".env/JSRUNTIME"
 
-# Audio remuxing.
-remux_audio = false # Not yet used by the current worker.
+
+mark_watched = false # Not yet implemented.
