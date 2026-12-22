@@ -12,6 +12,7 @@ db = Database()
 
 HEARTBEAT_INTERVAL = 5
 PRINT_HEARTBEAT = False
+EXTENSION_CONNECT_TIMEOUT_SECONDS = 10
 
 async def heartbeat(queue: asyncio.Queue):
     while True:
@@ -28,6 +29,13 @@ async def heartbeat(queue: asyncio.Queue):
 
 async def worker(queue: asyncio.Queue):
     print("[WORKER]  Starting worker")
+    # Keep the ASGI server available to accept the extension websocket during this wait.
+    print("[WORKER]  Waiting up to 10 seconds for the browser extension...")
+    if await state.wait_for_extension(EXTENSION_CONNECT_TIMEOUT_SECONDS):
+        print("[WORKER]  Browser extension connected; starting queue processing.")
+    else:
+        print("[WORKER]  Browser extension did not connect within 10 seconds; continuing.")
+
     async def worker_loop():
         while True:
             try:

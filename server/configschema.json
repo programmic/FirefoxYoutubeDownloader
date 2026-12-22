@@ -1,0 +1,543 @@
+{
+    "server connection": {
+        "label": "Server connection",
+        "description": "Settings for connecting to the server",
+        "settings": {
+            "host": {
+                "type": "string",
+                "label": "Host",
+                "description": "The host address of the server",
+                "tooltip": "The host address of the server. Use 'localhost' or '127.0.0.1' for local usage.",
+                "default": "127.0.0.1",
+                "pattern": "^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?|localhost)$"
+            },
+            "port": {
+                "type": "integer",
+                "label": "Port",
+                "description": "The port number to host the server on",
+                "tooltip": "While numbers outside this range are technically valid, they are not recommended for use.",
+                "default": 8765,
+                "min": 3000,
+                "max": 9999
+            }
+        }
+    },
+    "verbosity": {
+        "label": "Verbosity",
+        "description": "Settings for controlling the verbosity of the output",
+        "settings": {
+            "show_config_on_startup": {
+                "type": "boolean",
+                "label": "Show config on startup",
+                "description": "Whether to display the configuration settings when the server starts",
+                "tooltip": "Useful for debugging, but can be very verbose.",
+                "default": false
+            },
+            "progress": {
+                "type": "boolean",
+                "label": "Progress",
+                "description": "Whether to show yt-dlp progress",
+                "tooltip": "Useful for debugging, but can be very verbose.",
+                "default": true
+            },
+            "print_command": {
+                "type": "boolean",
+                "label": "Print command",
+                "description": "Whether to print the command being executed",
+                "tooltip": "Useful for debugging, but can be very verbose.",
+                "default": false
+            },
+            "ytdlp_verbal": {
+                "type": "boolean",
+                "label": "YTDLP verbal",
+                "description": "Whether to enable verbose output from yt-dlp",
+                "tooltip": "Useful for debugging, but can be very verbose.",
+                "default": false
+            },
+            "simple_progress": {
+                "type": "boolean",
+                "label": "Simple progress",
+                "description": "Whether to use a simple progress display",
+                "tooltip": "Cuts a good part of terminal output.",
+                "default": false
+            },
+            "stats_interval": {
+                "type": "integer",
+                "label": "Stats interval",
+                "description": "The interval in seconds between permanent status lines during a full encode",
+                "tooltip": "Set to 0 to disable. Useful for monitoring progress during long encodes.",
+                "default": 300,
+                "min": 0,
+                "max": 3600
+            }
+        }
+    },
+    "file_sorting_and_cleanup": {
+        "label": "File Sorting and Cleanup",
+        "description": "Settings for sorting and cleaning up files",
+        "settings": {
+            "remove_old_age_seconds": {
+                "type": "string",
+                "label": "Remove old files",
+                "description": "The age of files to remove",
+                "tooltip": "When run with <code>--remove_old</code>, files older than this many seconds are moved to the <code>old</code> subdirectory. 0 = disable.<br><br><b>Acceptable formats:</b><br><code>123456</code> (seconds)<br><code>1h30m</code> (1 hour 30 minutes)<br><code>2d</code> (2 days), etc.",
+                "pattern": "^(?:[0-9]+|(?:(?!.*([wdhms]).*\\1)(?:[0-9]+[wdhms]){1,5}))$"
+            }
+        }
+    },
+    "queue_and_download_behavior": {
+        "label": "Queue and download behavior",
+        "description": "Settings for controlling the queue and download behavior",
+        "settings": {
+            "download_timeout": {
+                "type": "integer",
+                "label": "Download timeout",
+                "description": "The timeout for downloads in seconds",
+                "tooltip": "The timeout for downloads in seconds. Set to 0 for no timeout. Reset for each individual video download.",
+                "default": 0,
+                "min": 0,
+                "max": 3600
+            },
+            "max_concurrent_downloads": {
+                "type": "integer",
+                "label": "Max concurrent downloads",
+                "description": "The maximum number of concurrent downloads",
+                "tooltip": "The maximum number of concurrent downloads. Set to 0 for unlimited.",
+                "default": 1,
+                "min": 0,
+                "max": 10
+            }
+        }
+    },
+    "authentication_and_cookies": {
+        "label": "Authentication and cookies",
+        "description": "Settings for authentication and cookies to use with the server",
+        "settings": {
+            "browser_name": {
+                "type": "string",
+                "label": "Browser name",
+                "description": "The name of the browser to use for authentication",
+                "tooltip": "The name of the browser to use for authentication. This is used to locate the cookies file.",
+                "default": "firefox"
+            },
+            "cookies_file": {
+                "type": "string",
+                "label": "Cookies file path",
+                "description": "The path to the cookies file to use for authentication",
+                "tooltip": "The path to the cookies file to use for authentication. This is used to locate the cookies file. Leave empty to use the default cookies file for the specified browser.",
+                "default": ""
+            },
+            "cookies_from_browser": {
+                "type": "boolean",
+                "label": "Cookies from browser",
+                "description": "Whether to use cookies from the specified browser",
+                "tooltip": "Whether to use cookies from the specified browser. If set to false, the cookies file specified in <code>cookies_file</code> will be used instead.",
+                "default": true
+            }
+        }
+    },
+    "video_and_audio_format_selection": {
+        "label": "Video and audio format selection",
+        "description": "End video preferences",
+        "settings": {
+            "max_resolution": {
+                "type": "string",
+                "label": "Max resolution",
+                "description": "The maximum resolution for video downloads",
+                "tooltip": "The maximum resolution for video downloads. Set to '0' for no limit. Examples: Height (1080), yt format (1920p), or resolution (1920x1080)",
+                "default": "1920x1080"
+            },
+            "max_video_fps": {
+                "type": "float",
+                "label": "Max video FPS",
+                "description": "The maximum frames per second for processed video",
+                "tooltip": "The maximum frames per second for video after processing. Set to '0' for no limit.",
+                "default": 29.97,
+                "min": 0,
+                "max": 240
+            }
+        }
+    },
+    "video_encoding_and_compression": {
+        "label": "Video encoding and compression",
+        "description": "Settings for video encoding and compression",
+        "settings": {
+            "video_codec": {
+                "type": "select",
+                "label": "Video codec",
+                "description": "The video codec to use for encoding",
+                "tooltip": "The video codec to use for encoding.",
+                "default": "hevc",
+                "options": [
+                    "av1",
+                    "hevc",
+                    "h264"
+                ]
+            },
+            "video_pixel_format": {
+                "type": "select",
+                "label": "Video pixel format",
+                "description": "The pixel format to use for video encoding",
+                "tooltip": "The pixel format to use for video encoding.",
+                "default": "yuv420p",
+                "options": [
+                    "yuv420p",
+                    "yuv420p10le",
+                    "yuv422p",
+                    "yuv444p"
+                ]
+            },
+            "video_crf": {
+                "type": "integer",
+                "label": "Video CRF",
+                "description": "The Constant Rate Factor for video encoding",
+                "tooltip": "The Constant Rate Factor for video encoding. Lower values result in higher quality and larger file sizes. Recommended range is 18-28 for h264/h265, 28-36 for HEVC, and 20-40 for AV1.",
+                "default": 25,
+                "min": 0,
+                "max": 51
+            },
+            "max_crf": {
+                "type": "integer",
+                "label": "Max CRF",
+                "description": "Worst CRF allowed for automatic CRF compression. ",
+                "tooltip": "When using size-based compression, this is the worst CRF allowed for automatic CRF compression. Lower values result in higher quality and larger file sizes.<br>Recommended range is 18-28 for h264/h265, 28-36 for HEVC, and 20-40 for AV1.",
+                "default": 32,
+                "min": 0,
+                "max": 51
+            },
+            "video_preset": {
+                "type": "select",
+                "label": "Video preset",
+                "description": "The encoding preset to use for video encoding",
+                "tooltip": "The encoding preset to use for video encoding. Lower values result in higher quality and slower encoding times. Recommended presets are 'medium' for AV1, 'slow' for HEVC, and 'fast' for H.264.",
+                "default": "slow",
+                "options": [
+                    "ultrafast",
+                    "superfast",
+                    "veryfast",
+                    "faster",
+                    "fast",
+                    "medium",
+                    "slow",
+                    "slower",
+                    "veryslow",
+                    "placebo"
+                ]
+            },
+            "ffmpeg_threads": {
+                "type": "integer",
+                "label": "FFmpeg threads",
+                "description": "The number of threads to use for FFmpeg encoding",
+                "tooltip": "The number of threads to use for FFmpeg encoding. Set to 0 to let FFmpeg use the available CPU cores.",
+                "default": 0,
+                "min": 0,
+                "max": 64
+            }
+        }
+    },
+    "output_size_management": {
+        "label": "Output size management",
+        "description": "Settings for managing the output size of downloaded videos",
+        "settings": {
+            "avoid_size_increase": {
+                "type": "boolean",
+                "label": "Avoid size increase",
+                "description": "Whether to avoid increasing the output size of downloaded videos",
+                "tooltip": "If enabled, the system will attempt to keep the output size of downloaded videos from increasing.",
+                "default": true
+            },
+            "on_size_fail": {
+                "type": "select",
+                "label": "On size fail",
+                "description": "Action to take when the output size exceeds the original size",
+                "tooltip": "Action to take when the output size exceeds the original size. Options are 'keep_original' to keep the original file, 'keep_processed' to keep the processed file, or 'delete_both' to delete both files.",
+                "default": "keep_source",
+                "options": [
+                    "keep_source",
+                    "fail",
+                    "encode_anyway"
+                ]
+            },
+            "size_tolerance_per_30m": {
+                "type": "float",
+                "label": "Size tolerance per 30min",
+                "description": "Size tolerance increase in percent per 30 minutes of encoding time",
+                "tooltip": "As size prediction is not perfect, this allows for a percentage increase in size per 30 minutes of encoding time. For example, if set to 10, a video taking 1 hour to encode can be up to 20% larger than the specified size before being considered a failure and being reencoded.",
+                "default": 3,
+                "min": 0,
+                "max": 100
+            },
+            "size_tolerance_max": {
+                "type": "float",
+                "label": "Maximum size tolerance",
+                "description": "Maximum allowed size increase in percent",
+                "tooltip": "Caps the total time-based size tolerance. For example, 20 allows an output to be up to 20% larger than the source.",
+                "default": 20,
+                "min": 0,
+                "max": 500
+            }
+        }
+    },
+    "crf_search_and_encoding_attempts": {
+        "label": "CRF search and encoding attempts",
+        "description": "Settings for controlling the CRF search and encoding attempts",
+        "settings": {
+            "crf_search_only": {
+                "type": "boolean",
+                "label": "CRF search only",
+                "description": "Whether to only perform a CRF search without encoding",
+                "tooltip": "If enabled, the system will only perform a CRF search and print the results without actually encoding the video.",
+                "default": false
+            },
+            "crf_search_samples": {
+                "type": "integer",
+                "label": "CRF search samples",
+                "description": "Number of samples to use for CRF search",
+                "tooltip": "The number of samples to use for the CRF search. More samples will provide a more accurate result but will take longer.",
+                "default": 6,
+                "min": 0,
+                "max": 20
+            },
+            "crf_search_seconds": {
+                "type": "integer",
+                "label": "CRF search seconds",
+                "description": "Number of seconds to use for CRF search",
+                "tooltip": "The number of seconds to use for the CRF per sample in the search. More seconds will provide a more accurate result but will take longer.",
+                "default": 15,
+                "min": 1,
+                "max": 300
+            },
+            "max_encode_attempts": {
+                "type": "integer",
+                "label": "Max encode attempts",
+                "description": "Maximum number of encoding attempts per video",
+                "tooltip": "The maximum number of encoding attempts per video. If the encoded file is not satisfactory, it will be retried up to this number of times.",
+                "default": 3,
+                "min": 1,
+                "max": 10
+            }
+        }
+    },
+    "audio_processing": {
+        "label": "Audio processing",
+        "description": "Settings for audio processing",
+        "settings": {
+            "audio_bitrate": {
+                "type": "string",
+                "label": "Audio bitrate",
+                "description": "The bitrate to use for audio encoding",
+                "tooltip": "The bitrate to use for audio encoding. Examples: '96k', '128k', '192k', etc.",
+                "default": "96k"
+            },
+            "normalize_audio": {
+                "type": "integer",
+                "label": "Normalize audio",
+                "description": "Level to normalize audio to",
+                "tooltip": "Level to normalize audio to (0 = disabled, 1 = normalize to -1 dB, 2 = normalize to -2 dB, etc.)",
+                "default": -16
+            }
+        }
+    },
+    "final_output_and_merging": {
+        "label": "Final output and merging",
+        "description": "Settings for final output and merging of video and audio",
+        "settings": {
+            "merge_final": {
+                "type": "boolean",
+                "label": "Merge final",
+                "description": "Whether to merge the final video and audio into a single file",
+                "tooltip": "If enabled, the system will merge the final video and audio into a single file. If disabled, the video and audio will be kept separate.",
+                "default": true
+            }
+        }
+    },
+    "download_output_and_bookkeeping": {
+        "label": "Download output and bookkeeping",
+        "description": "Settings for download output and bookkeeping",
+        "settings": {
+            "output_dir": {
+                "type": "string",
+                "label": "Output directory",
+                "description": "The directory to save downloaded videos to",
+                "tooltip": "The directory to save downloaded videos to. If the directory does not exist, it will, if possible, be created.",
+                "default": "E:/downloads"
+            },
+            "output_template": {
+                "type": "string",
+                "label": "Output template",
+                "description": "The template for naming downloaded video files",
+                "tooltip": "The template for naming downloaded video files. Use yt-dlp format codes. Example: '%(title).150B.%(ext)s' will name the file with the video title truncated to 150 characters, and extension.",
+                "default": "%(title).150B.%(ext)s"
+            },
+            "title_remove_emojis": {
+                "type": "boolean",
+                "label": "Remove emojis from titles",
+                "description": "Remove emoji characters from downloaded file names and embedded metadata",
+                "tooltip": "When enabled, emoji characters are removed from output filenames and title-related metadata.",
+                "default": true
+            },
+            "database_file": {
+                "type": "string",
+                "label": "Database file",
+                "description": "The SQLite database file for bookkeeping",
+                "tooltip": "The SQLite database file for bookkeeping. If the file does not exist, it will be created.",
+                "default": "downloads.db"
+            }
+        }
+    },
+    "subtitle_and_metadata_post_processing": {
+        "label": "Subtitle and metadata post-processing",
+        "description": "Settings for subtitle and metadata post-processing",
+        "settings": {
+            "embed_chapters": {
+                "type": "boolean",
+                "label": "Embed chapters",
+                "description": "Whether to embed chapters into the video file",
+                "tooltip": "If enabled, the system will embed chapters into the video file. If disabled, chapters will be kept as separate files.",
+                "default": true
+            },
+            "embed_metadata": {
+                "type": "boolean",
+                "label": "Embed metadata",
+                "description": "Whether to embed metadata into the video file",
+                "tooltip": "If enabled, the system will embed metadata into the video file. If disabled, metadata will be kept as separate files.",
+                "default": true
+            },
+            "embed_subtitles": {
+                "type": "boolean",
+                "label": "Embed subtitles",
+                "description": "Whether to embed subtitles into the video file",
+                "tooltip": "If enabled, the system will embed subtitles into the video file. If disabled, subtitles will be kept as separate files.",
+                "default": true
+            },
+            "embed_thumbnail": {
+                "type": "boolean",
+                "label": "Embed thumbnail",
+                "description": "Whether to embed thumbnails into the video file",
+                "tooltip": "If enabled, the system will embed thumbnails into the video file. If disabled, thumbnails will be kept as separate files.",
+                "default": true
+            },
+            "subtitle_languages": {
+                "type": "array",
+                "label": "Subtitle languages",
+                "description": "The languages of subtitles to download and embed",
+                "tooltip": "The languages of subtitles to download and embed. Use ISO 639-1 codes. Example: ['en', 'es'] will download and embed English and Spanish subtitles.",
+                "default": [
+                    "en",
+                    "de"
+                ]
+            },
+            "write_subtitles": {
+                "type": "boolean",
+                "label": "Write subtitles",
+                "description": "Whether to write subtitles to separate files",
+                "tooltip": "If enabled, the system will write subtitles to separate files. If disabled, subtitles will not be written to separate files.",
+                "default": true
+            }
+        }
+    },
+    "sponsorblock_post_processing": {
+        "label": "SponsorBlock post-processing",
+        "description": "Settings for SponsorBlock post-processing",
+        "settings": {
+            "sponsorblock_enabled": {
+                "type": "boolean",
+                "label": "SponsorBlock enabled",
+                "description": "Whether to enable SponsorBlock post-processing",
+                "tooltip": "If enabled, the system will use SponsorBlock to skip segments of videos that are marked as sponsors, self-promotion, or other categories.",
+                "default": true
+            },
+            "sponsorblock_categories": {
+                "type": "array",
+                "label": "SponsorBlock categories",
+                "description": "The categories of SponsorBlock segments to skip",
+                "tooltip": "The categories of SponsorBlock segments to skip. Use the following codes: 'sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'music_offtopic', 'preview', 'filler'. Example: ['sponsor', 'selfpromo'] will skip sponsor and self-promotion segments.",
+                "default": [
+                    "sponsor",
+                    "selfpromo"
+                ],
+                "options": [
+                    "sponsor",
+                    "selfpromo",
+                    "interaction",
+                    "intro",
+                    "outro",
+                    "music_offtopic",
+                    "preview",
+                    "filler"
+                ]
+            },
+            "sb_force_keyframe_at_cut": {
+                "type": "boolean",
+                "label": "Force keyframe at cut",
+                "description": "Whether to force a keyframe at the cut points when skipping SponsorBlock segments",
+                "tooltip": "If enabled, the system will force a keyframe at the cut points when skipping SponsorBlock segments. This may result in a slight quality loss but ensures smoother playback and video-audio synchronization.",
+                "default": true
+            }
+        }
+    },
+    "ui_and_browser_behavior": {
+        "label": "UI and browser behavior",
+        "description": "Settings for UI and browser behavior",
+        "settings": {
+            "close_tab_on_success": {
+                "type": "boolean",
+                "label": "Close tab on success (WIP)",
+                "description": "Whether to close the browser tab after a successful download (WIP)",
+                "tooltip": "If enabled, the system will automatically close the browser tab after a successful download. If disabled, the tab will remain open. This is not yet implemented / WIP",
+                "default": false
+            },
+            "close_tab_on": {
+                "type": "select",
+                "label": "Close tab on",
+                "description": "When to close the browser tab after a successful download (WIP)",
+                "tooltip": "When to close the browser tab after a successful download. Options are 'enqueue' to close the tab after enqueuing the download, or 'download' to close the tab after the download is complete. This is not yet implemented / WIP",
+                "default": "enqueue",
+                "options": [
+                    "enqueue",
+                    "download"
+                ]
+            }
+        }
+    },
+    "external_tools": {
+        "label": "External tools",
+        "description": "Settings for external tools used by the server",
+        "settings": {
+            "ffmpeg_loc": {
+                "type": "string",
+                "label": "FFmpeg path",
+                "description": "The path to the FFmpeg executable",
+                "tooltip": "The path to the FFmpeg executable. If empty, the system will attempt to find FFmpeg in the system PATH.<br>For data security reasons, will also resolve aliases from .env: By inputting .env/<path> here, it will be replaced with the actual path from the .env file.",
+                "default": ".env/FFMPEG"
+            },
+            "ffprobe_loc": {
+                "type": "string",
+                "label": "FFprobe path",
+                "description": "The path to the FFprobe executable",
+                "tooltip": "The path to the FFprobe executable. If empty, the system will attempt to find FFprobe in the system PATH.<br>For data security reasons, will also resolve aliases from .env: By inputting .env/<path> here, it will be replaced with the actual path from the .env file.",
+                "default": ".env/FFPROBE"
+            },
+            "js_runtime_loc": {
+                "type": "string",
+                "label": "js runtime path",
+                "description": "The path to the JavaScript runtime",
+                "tooltip": "The path to the JavaScript runtime. If empty, the system will attempt to find javascript in the system PATH.<br>For data security reasons, will also resolve aliases from .env: By inputting .env/<path> here, it will be replaced with the actual path from the .env file.",
+                "default": ".env/JSRUNTIME"
+            }
+        }
+    },
+    "watch_history_behavior": {
+        "label": "Watch history behavior",
+        "description": "Settings for watch history behavior",
+        "settings": {
+            "mark_watched": {
+                "type": "boolean",
+                "label": "Mark watched",
+                "description": "Whether to mark videos as watched after download",
+                "tooltip": "If enabled, the system will mark videos as watched after they have been downloaded. This is useful for keeping track of which videos have already been downloaded.",
+                "default": false
+            }
+        }
+    }
+}

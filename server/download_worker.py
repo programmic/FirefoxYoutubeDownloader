@@ -13,9 +13,12 @@ import time
 from collections import deque
 from fractions import Fraction
 from pathlib import Path
+from unittest import case
 from urllib.parse import parse_qs, urlparse
 from dotenv import load_dotenv
 from tqdm import tqdm
+
+from .state import send_extension_command, CLOSE_TAB_MODE, config
  
 from . import database as db
 from . import config as config_module
@@ -45,11 +48,27 @@ MARKER_TITLE     = f"{'[TITLE]':<15}"
 MARKER_DATABANK  = f"{'[DATABANK]':<15}"
 MARKER_POSTPROCESS = f"{'[POSTPROCESS]':<15}"
 YTDLP_PROGRESS_MARKER = "[download]"
+YTDLP_IDLE_STATUS_SECONDS = 30
 _FINAL_CONTAINER = "mkv"            # holds AV1/HEVC + Opus + srt + chapters + cover cleanly
 _YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 _DATABANK_LOCK = threading.Lock()
 _DOWNLOAD_SLOTS = None              # created lazily, see _get_download_slots()
 _SRT_TIME_RE = re.compile(r"(\d+):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})")
+
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"
+    "\U0001FC00-\U0001FFFD"
+    "\U0001F1E6-\U0001F1FF"
+    "\U0001F3FB-\U0001F3FF"
+    "\U00002600-\U000027BF"
+    "\U00002300-\U000023FF"
+    "\U00002B00-\U00002BFF"
+    "\u200d\uFE0E\uFE0F\u20E3"
+    "\u00A9\u00AE\u2122"
+    "\U000E0020-\U000E007F"
+    "]"
+)
 
 # Size policy of the final encode (see _encode_to_size_target)
 _DEFAULT_CRF = {"av1": 30, "hevc": 25, "h264": 22}
@@ -65,11 +84,17 @@ _SKIP_MARGIN = 1.15           # estimate at max_crf this far above the limit -> 
 _ABORT_MIN_FRACTION = 0.30    # earliest progress at which a hopeless full encode may be stopped
 _ABORT_MIN_DURATION = 600     # ... and only for videos this long (s); the muxer buffers a few seconds of output, which skews the live size of short files
 _ABORT_MARGIN = 1.15          # ... when its projected size exceeds the limit by this factor
+_SIZE_TOLERANCE_INTERVAL = 1800.0
+_DEFAULT_SIZE_TOLERANCE_PER_30M = 3.0
+_DEFAULT_SIZE_TOLERANCE_MAX = 20.0
 _SAMPLE_MAX_SHARE = 0.40      # sample clips may cover at most this share of the video
 _SAMPLE_MIN_SECONDS = 3.0
 _PROGRESS_KEYS = {"frame", "fps", "bitrate", "total_size", "out_time_us", "out_time_ms", "out_time",
                   "dup_frames", "drop_frames", "speed", "progress"}
 _WARNED_CONFIG = set()
+
+_CONFIG = config
+
 
 def tout(*msg, **kwargs) -> None:
     """
@@ -206,6 +231,24 @@ def _build_ytdlp_auth_args(config, silence="quiet"):
 
     return args
 
+def _ytdlp_mark_watched(url: str, auth_args: list[str]) -> None:
+    """Mark a video as watched without downloading it."""
+    try:
+        import yt_dlp
+
+        ydl_opts = {
+            'mark_watched': True,
+            'skip_download': True,
+            'quiet': True,
+            'no_warnings': False,
+            'cookies': auth_args,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.extract_info(url, download=False)
+
+    except Exception as e:
+        print(f"Failed to mark {url} as watched: {e}")
 
 async def _get_video_resolution(video_path, ffprobe_path):
     """Return the first video stream resolution using ffprobe."""
@@ -326,6 +369,20 @@ def _fetch_video_title(url, conf_args=None): #used in download_worker.py and sel
     return asyncio.run(_fetch_video_title_async(url, conf_args=conf_args))
  
  
+def _get_or_fetch_title(url, fetch=False):
+    """Return a cached title, optionally fetching and persisting a valid one."""
+    title = _load_title_from_databank(url)
+    if title or not fetch:
+        return title
+
+    title = _fetch_video_title(url)
+    if not title or title == url or title.strip().upper() in {"NA", "N/A", "NONE"}:
+        return None
+
+    _write_title_to_databank(url, title)
+    return title
+
+
 async def _fetch_video_title_async(url, conf_args=None):
     """Asynchronous title fetching to keep the FastAPI event loop unblocked."""
     if url in _RUNTIME_TITLE_CACHE:
@@ -340,7 +397,7 @@ async def _fetch_video_title_async(url, conf_args=None):
         _RUNTIME_TITLE_CACHE[url] = cached_title
         return cached_title
  
-    config = getattr(config_module, "CONFIG", {})
+    config = _CONFIG
     try:
         args = ["yt-dlp", "--get-title", "--no-download", "--quiet"]
         if conf_args is None:
@@ -406,6 +463,31 @@ async def _fetch_playlist_title_async(url, conf_args=None):
 # Small helpers
 # ---------------------------------------------------------------------------
  
+def _remove_emojis(text: str) -> str:
+    """Remove emoji characters while preserving the surrounding text."""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = _EMOJI_RE.sub(" ", text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _sanitize_downloaded_name(source: Path, config=None) -> Path:
+    """Rename a downloaded staging file so its filename has no emoji characters."""
+    config = config if config is not None else getattr(config_module, "CONFIG", {})
+    if not config.get("title_remove_emojis", False):
+        return source
+
+    clean_stem = _remove_emojis(source.stem)
+    if not clean_stem:
+        clean_stem = "Untitled"
+    clean_source = _unique_path(source.with_name(f"{clean_stem}{source.suffix}"))
+    if clean_source == source:
+        return source
+    source.rename(clean_source)
+    return clean_source
+
+
 def _resolve_project_path(value):
     path = Path(value)
     if path.is_absolute():
@@ -544,7 +626,46 @@ def _classify_ytdlp_failure(output):
     if re.search(r"postprocessing|ffmpeg|thumbnail|subtitle|embed|unable to convert|conversion failed", text):
         return "post"
     return "other"
- 
+
+def _resolve_codec_specific_preset(codec: str, preset: str | int | None) -> str | int:
+    """Resolve the codec-specific preset based on the codec and user-defined preset."""
+    presets = [
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+        "placebo",
+    ]
+
+    if not isinstance(codec, str):
+        raise ValueError(f"Invalid codec type: {type(codec).__name__}. Expected a string.")
+    if not isinstance(preset, (str, int, type(None))) or isinstance(preset, bool):
+        raise ValueError(f"Invalid preset type: {type(preset).__name__}. Expected a string, integer, or None.")
+    if codec not in ("av1", "hevc", "h264"):
+        raise ValueError(f"Unknown codec {codec!r} (use av1, hevc or h264)")
+
+    if preset is None:
+        tout(f"[CONFIG] No video_preset specified; using default for codec {codec}.")
+        return 4 if codec == "av1" else "slower"
+
+    if isinstance(preset, str):
+        preset = preset.strip()
+        if preset.isdigit():
+            preset = int(preset)
+        elif preset not in presets:
+            raise ValueError(f"Invalid preset {preset!r}. Must be one of {presets} or an integer from 1 to 10.")
+
+    if isinstance(preset, int):
+        if not 1 <= preset <= 10:
+            raise ValueError(f"Invalid numeric preset {preset}. Must be between 1 and 10.")
+        preset = presets[preset - 1]
+
+    return presets.index(preset) if codec == "av1" else preset
 
 def _video_codec_args(config, crf=None):
     """(encoder args, pixel format) for the single final encode.
@@ -562,25 +683,27 @@ def _video_codec_args(config, crf=None):
         crf = config.get("video_crf")
     preset = config.get("video_preset")
  
+    codec_specific_preset = _resolve_codec_specific_preset(codec, preset)
+    
     if codec == "av1":
         return [
             "-c:v", "libsvtav1",
-            "-preset", str(4 if preset is None else preset),
+            "-preset", codec_specific_preset,
             "-crf", str(_DEFAULT_CRF["av1"] if crf is None else crf),
             "-svtav1-params", "tune=0",  # tune for visual quality instead of PSNR
         ], pixel_format
     if codec == "hevc":
         return [
             "-c:v", "libx265",
-            "-preset", str("slow" if preset is None else preset),
+            "-preset", codec_specific_preset,
             "-crf", str(_DEFAULT_CRF["hevc"] if crf is None else crf),
-            "-tag:v", "hvc1",  # Apple players need this tag
+            "-tag:v", "hvc1",
             "-x265-params", "log-level=error",
         ], pixel_format
     if codec == "h264":
         return [
             "-c:v", "libx264",
-            "-preset", str("slower" if preset is None else preset),
+            "-preset", codec_specific_preset,
             "-crf", str(_DEFAULT_CRF["h264"] if crf is None else crf),
         ], pixel_format
     raise ValueError(f"Unknown video_codec {codec!r} (use av1, hevc or h264)")
@@ -627,6 +750,18 @@ def _config_number(config, name, default, kind=float, minimum=None):
         _warn_once(f"low:{name}", f"[CONFIG] {name} = {raw!r} is below the minimum of {minimum}; using {default}.")
         return default
     return value
+
+
+def _size_tolerance_settings(config):
+    return (
+        _config_number(config, "size_tolerance_per_30m", _DEFAULT_SIZE_TOLERANCE_PER_30M, float, 0.0) / 100.0,
+        _config_number(config, "size_tolerance_max", _DEFAULT_SIZE_TOLERANCE_MAX, float, 0.0) / 100.0,
+    )
+
+
+def _size_tolerance(elapsed, settings):
+    per_30m, maximum = settings
+    return min(elapsed / _SIZE_TOLERANCE_INTERVAL * per_30m, maximum)
 
 
 def _resolve_crf_range(config):
@@ -963,16 +1098,16 @@ def _source_frame_rate(stream):
  
  
 def _resolve_frame_rate(stream, config):
-    """Return the source rate capped by max_video_fps, or None when no rate is usable."""
+    """Return the source rate capped by max_video_fps, or None when no rate is usable. When max_fps is not positive, the source rate is used (or None if it cannot be resolved)."""
     source_rate = _source_frame_rate(stream)
     maximum = _config_number(config, "max_video_fps", 0.0, float, 0.0)
     if maximum <= 0 or source_rate is None:
         if maximum <= 0:
-            tout(MARKER_ENCODE, "Could not resolve target frame rate: Target ({maximum}) is not positive. Using source frame rate ({source_rate}).")
+            tout(MARKER_ENCODE, f"max_video_fps ({maximum:g}) is not positive; using source frame rate ({source_rate}).")
         if source_rate is None:
-            tout(MARKER_ENCODE, "Could not resolve source frame rate. Using target frame rate ({maximum}).")
+            tout(MARKER_ENCODE, f"Could not resolve source frame rate; leaving it uncapped (max_video_fps={maximum:g}).")
         return source_rate
-    return float(f"{min(float(source_rate), maximum):.6f}".rstrip("0").rstrip("."))
+    return f"{min(float(source_rate), maximum):.6f}".rstrip("0").rstrip(".")
 
 
 def _video_frame_count(stream):
@@ -1004,6 +1139,7 @@ async def _run_capture(cmd):
  
 def _print_command(cmd):
     if config_module.CONFIG.get("print_command"):
+        print("============================")
         print(*cmd)
         print("============================")
  
@@ -1050,6 +1186,27 @@ async def _run_ffmpeg_stream(cmd, on_progress=None):
         await _stop_process(proc)
         raise
     return returncode, "".join(output_tail), aborted
+
+
+async def _run_ffmpeg_with_progress(cmd, duration, description):
+    last_position = 0.0
+    with tqdm(
+        total=max(duration, 1.0),
+        desc=description,
+        unit="s",
+        dynamic_ncols=True,
+        file=sys.stdout,
+        leave=True,
+    ) as bar:
+        def update_progress(progress):
+            nonlocal last_position
+            elapsed = _progress_elapsed(progress, duration)
+            if elapsed is not None and elapsed > last_position:
+                bar.update(elapsed - last_position)
+                last_position = elapsed
+            return False
+
+        return await _run_ffmpeg_stream(cmd, on_progress=update_progress)
 
 
 def _progress_size(progress, out_path):
@@ -1149,25 +1306,38 @@ async def _measure_samples(ctx, windows, crf, label):
     }
 
 
-async def _run_ffmpeg(cmd, duration, total_frames=None, desc="Encode", *,
-                      out_path=None, ref_size=None, abort_above=None, snapshot_every=0.0):
+async def _run_ffmpeg(
+    cmd: list[str] | tuple[str, ...] | str,
+    duration: float,
+    total_frames: int | None = None,
+    desc: str = "Encode", *,
+    out_path: str | None = None,
+    ref_size: float | None = None,
+    abort_above: float | None = None,
+    snapshot_every: float = 0.0,
+    size_tolerance: float | None = None,
+    tolerance_elapsed_offset: float = 0.0
+    ) -> dict:
     """Run the final encode with a live progress bar.
 
     Next to percent / ETA the bar shows speed, fps, the output size so far and the size it is heading for
     (relative to `ref_size`). Every `snapshot_every` seconds a permanent status line is written above the bar,
     so the log can be scrolled back later. If `abort_above` (bytes) is given and the projected final size
-    stays above it once enough of the video is done, the encode is stopped (it cannot succeed anyway).
+    stays above its tolerance-adjusted limit once enough of the video is done, the encode is stopped.
     Returns a statistics dict; raises RuntimeError if ffmpeg fails."""
     use_frame_progress = total_frames is not None and total_frames > 0
     progress_unit = "frame" if use_frame_progress else "s"
     progress_unit_label = "frames" if use_frame_progress else "s"
     bar_format = (
         "{desc}: {percentage:6.2f}%|{bar}| "
-        "{n:.0f}/{total:.0f} " + progress_unit_label + " "
+        "{n:,.0f}/{total:,.0f} " + progress_unit_label + " "
         "[{elapsed}<{remaining}] {postfix}"
     )
     started = time.monotonic()
-    stats = {"aborted": False, "projected": None, "fraction": 0.0, "size": None, "frames": 0, "wall": 0.0}
+    stats = {
+        "aborted": False, "projected": None, "fraction": 0.0, "size": None,
+        "frames": 0, "wall": 0.0, "abort_limit": None,
+    }
     last_snapshot = started
     last_position = 0.0
 
@@ -1206,6 +1376,9 @@ async def _run_ffmpeg(cmd, duration, total_frames=None, desc="Encode", *,
 
             fps = _progress_fps(progress)
             parts = [part for part in (_progress_speed(progress), None if fps is None else f"{fps:.1f}fps") if part]
+            if use_frame_progress:
+                remaining_frames = max(bar.total - bar.n, 0)
+                parts.insert(0, f"(-{remaining_frames:,.0f} frames remaining)")
             text = " ".join(parts)
             if size is not None:
                 size_text = _format_bytes(size)
@@ -1231,9 +1404,15 @@ async def _run_ffmpeg(cmd, duration, total_frames=None, desc="Encode", *,
                         line += f" = {projected / ref_size:.0%} of source"
                 tqdm.write(line, file=sys.stdout)
 
-            if (abort_above is not None and projected is not None
-                    and fraction >= _ABORT_MIN_FRACTION and projected > abort_above):
+            elapsed_tolerance = (
+                _size_tolerance(tolerance_elapsed_offset + now - started, size_tolerance)
+                if size_tolerance is not None else 0.0
+            )
+            abort_limit = abort_above * (1 + elapsed_tolerance) if abort_above is not None else None
+            if (abort_limit is not None and projected is not None
+                    and fraction >= _ABORT_MIN_FRACTION and projected > abort_limit):
                 stats["aborted"] = True
+                stats["abort_limit"] = abort_limit
                 return True
             return False
 
@@ -1242,8 +1421,8 @@ async def _run_ffmpeg(cmd, duration, total_frames=None, desc="Encode", *,
         if aborted:
             tqdm.write(
                 f"{MARKER_ENCODE} {desc}: stopped at {stats['fraction']:.0%}; projected size "
-                f"{_format_bytes(stats['projected'])} is far above the limit "
-                f"({_format_bytes(abort_above)} incl. margin).",
+                f"{_format_bytes(stats['projected'])} is above the live cutoff "
+                f"({_format_bytes(stats['abort_limit'])} incl. margins).",
                 file=sys.stdout,
             )
             return stats
@@ -1293,15 +1472,15 @@ async def _keep_source(path, ffmpeg, out_path):
 
 
 async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, total_frames):
-    """Produce the final file at the best quality that is still SMALLER than the download.
+    """Produce the final file at the best quality within the configured size tolerance.
 
     There is no size target. video_crf is the quality you want; the CRF is raised only as far as needed
-    to end up below the source, and never above max_crf (the worst quality you accept).
+    to end up below the source (allowing a time-based tolerance), and never above max_crf (the worst quality you accept).
 
     1. CRF search: short clips spread over the video are encoded at a few CRF values (minutes, not hours)
        to find the lowest CRF whose estimated size is clearly below the source.
     2. One full encode at that CRF, with live size projection. A hopeless encode is stopped early.
-    3. If the finished file is still not smaller than the source, the real result calibrates the model and
+    3. If the finished file exceeds the time-based tolerance, the real result calibrates the model and
        at most `max_encode_attempts` - 1 corrective encodes follow, still capped by `max_crf`.
 
     Returns (outcome, message); outcome is "accepted" (out_path holds the result), "rejected" (no
@@ -1322,7 +1501,8 @@ async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, to
     max_attempts = _config_number(config, "max_encode_attempts", 3, int, 1)
     search_only = bool(config.get("crf_search_only", False))
     accept_oversized = _resolve_on_size_fail(config) == "encode_anyway"
-    limit_ratio = 1.0                         # never publish more than the (cut-adjusted) download size
+    size_tolerance = _size_tolerance_settings(config)
+    limit_ratio = 1.0                         # baseline limit: the (cut-adjusted) download size
     goal = limit_ratio * _SEARCH_SAFETY       # the search wants an estimate clearly below the limit
     model = _SizeModel(_DEFAULT_SLOPE.get(codec, 0.1))
     rows = []
@@ -1400,10 +1580,10 @@ async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, to
     # ---------------------------------------------------------------- 2./3. full encode (+ corrections)
     crf = chosen
     attempt = 0
+    total_encode_wall = 0.0
     while True:
         attempt += 1
         out_path.unlink(missing_ok=True)
-        started = time.monotonic()
         stats = await _run_ffmpeg(
             make_cmd(crf), duration=output_duration, total_frames=total_frames,
             desc=f"{MARKER_ENCODE} CRF:{crf} (try {attempt}/{max_attempts})",
@@ -1411,8 +1591,11 @@ async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, to
             abort_above=(None if accept_oversized or output_duration < _ABORT_MIN_DURATION
                          else ref_size * limit_ratio * _ABORT_MARGIN),
             snapshot_every=snapshot_every,
+            size_tolerance=size_tolerance,
+            tolerance_elapsed_offset=total_encode_wall,
         )
-        wall = time.monotonic() - started
+        wall = stats["wall"]
+        total_encode_wall += wall
         if stats["aborted"]:
             size = stats["projected"]
             ratio = size / ref_size
@@ -1430,8 +1613,12 @@ async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, to
                       f"{ratio:.0%} (estimate off by {model.samples[crf] / ratio - 1:+.0%}).")
         model.full[crf] = ratio
 
-        if not stats["aborted"] and ratio <= limit_ratio:
-            return finish("accepted", f"CRF {crf}: {ratio:.0%} of the source.")
+        acceptance_limit = limit_ratio + _size_tolerance(total_encode_wall, size_tolerance)
+        if not stats["aborted"] and ratio <= acceptance_limit:
+            if ratio <= limit_ratio:
+                return finish("accepted", f"CRF {crf}: {ratio:.0%} of the source.")
+            return finish("accepted", f"CRF {crf}: {ratio:.0%} of the source, within the "
+                                      f"{acceptance_limit:.0%} time-based size allowance.")
 
         if crf >= max_crf or attempt >= max_attempts:
             if not stats["aborted"] and accept_oversized:
@@ -1439,10 +1626,11 @@ async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, to
                                           f"(on_size_fail = encode_anyway).")
             why = "max_crf reached" if crf >= max_crf else f"max_encode_attempts ({max_attempts}) used up"
             return finish("rejected", f"{why}; the encode at CRF {crf} is {ratio:.0%} of the source "
-                                      f"(limit {limit_ratio:.0%}).")
+                                      f"(time-based limit {acceptance_limit:.0%}).")
 
         next_crf = min(max(math.ceil(model.crf_for(goal) - 1e-9), crf + 1), max_crf)
-        tout(f"{MARKER_ENCODE} Not smaller than the source; next try at CRF {next_crf} (calibrated with the real result).")
+        tout(f"{MARKER_ENCODE} Above the time-based size allowance (would be {ratio:.0%}, allowed {acceptance_limit:.0%}, that is {ratio - acceptance_limit:.0%} over); next try at CRF {next_crf} "
+             "(calibrated with the real result).")
         crf = next_crf
 
 
@@ -1460,11 +1648,16 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
     ffmpeg, ffprobe = _resolve_ffmpeg_tools(ffmpeg_location)
  
     print(f"{MARKER_SOURCE} Analysing {path.name if len(path.name) <= 75 else path.name[:72] + '...'}")
+    tout(f"{MARKER_SOURCE} Reading chapter metadata...")
     chapters = (await _probe_json(ffprobe, path, "-show_chapters")).get("chapters", [])
     # No -count_frames: it decodes the whole file silently (minutes of black box). The output is resampled
     # to a constant frame rate below, so duration x fps predicts its frame count at least as well.
+    tout(f"{MARKER_SOURCE} Reading stream information...")
     streams = (await _probe_json(ffprobe, path, "-show_streams")).get("streams", [])
-    duration = float((await _probe_json(ffprobe, path, "-show_format"))["format"]["duration"])
+    tout(f"{MARKER_SOURCE} Reading container metadata...")
+    format_info = (await _probe_json(ffprobe, path, "-show_format")).get("format", {})
+    duration = float(format_info["duration"])
+    format_tags = format_info.get("tags") or {}
  
     # main video stream (not an attached cover picture) and at least one audio stream
     video_idx = next(
@@ -1490,7 +1683,15 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
     cuts = _merge_ranges(chapter_ranges)
     
     tout(f"{MARKER_ENCODE} SponsorBlock: {len(cuts)} segment(s) marked for removal.")
-    tout(f"{MARKER_ENCODE} {chapters}")
+    if chapters != []:
+        chapters_verbal = []
+        chapters_verbal.extend(
+            title
+            for c in (chapters or [])
+            if (title := (c.get("tags") or {}).get("title"))
+        )
+        tout(f"SponsorBlock chapters:\n" + "\n".join(f"- {chapter}" for chapter in chapters_verbal))
+
     keep, cursor = [], 0.0
     for start, end in cuts:
         if start - cursor > 0.05:
@@ -1527,17 +1728,18 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
     aargs = _audio_codec_args(config)
     out_path = path.with_name(f"{path.stem}.final.{_FINAL_CONTAINER}")
 
-    # What we are up against: the size the kept part of the download "should" have. Comparing with the whole
-    # file would be too generous whenever SponsorBlock removed something.
     source_size = path.stat().st_size
     ref_size = source_size * output_duration / duration if duration > 0 else float(source_size)
     audio_bps = _parse_bitrate(config.get("audio_bitrate", "96k"))
     if audio_bps is None:
-        _warn_once("audio_bitrate", f"[CONFIG] Cannot parse audio_bitrate {config.get('audio_bitrate')!r}; "
-                                    f"size estimates will ignore the audio track.")
+        _warn_once(
+                "audio_bitrate",
+                f"[CONFIG] Cannot parse audio_bitrate {config.get('audio_bitrate')!r}; "
+                f"size estimates will ignore the audio track."
+            )
     audio_bytes = (audio_bps or 0.0) * output_duration / 8
 
-    print(f"{MARKER_SOURCE} {video_stream.get('codec_name', '?')} {video_stream.get('width', '?')}x{video_stream.get('height', '?')}"
+    tout(f"{MARKER_SOURCE} {video_stream.get('codec_name', '?')} {video_stream.get('width', '?')}x{video_stream.get('height', '?')}"
           f" @ {frame_rate or '?'} fps | {_format_bytes(source_size)} = "
           f"{source_size * 8 / duration / 1e6 if duration > 0 else 0:.2f} Mb/s overall | {duration / 60:.1f} min")
     tout(f"{MARKER_ENCODE} Cutting {len(cuts)} segment(s) | Kept ranges: {len(keep)} | Output duration: {output_duration:.2f}s")
@@ -1552,11 +1754,14 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
             sub_inputs = []
             subtitle_streams = [st for st in streams if st.get("codec_type") == "subtitle"]
             for ordinal, st in enumerate(subtitle_streams):
+                tout(f"{MARKER_ENCODE} Extracting subtitle track {ordinal + 1}/{len(subtitle_streams)}...")
                 raw = workdir / f"sub{ordinal}.srt"
-                rc, err = await _run_capture([
-                    ffmpeg, "-y", "-v", "error", "-i", str(path),
+                rc, err, _ = await _run_ffmpeg_with_progress([
+                    ffmpeg, "-y", "-v", "error",
+                    "-progress", "pipe:1", "-stats_period", "1", "-nostats",
+                    "-i", str(path),
                     "-map", f"0:{st['index']}", "-c:s", "srt", str(raw),
-                ])
+                ], duration, f"Subtitle {ordinal + 1}/{len(subtitle_streams)}")
                 if rc != 0:
                     tout(f"{MARKER_ENCODE} Could not extract subtitle stream {st['index']}; skipping it: {err.strip()[-200:]}")
                     continue
@@ -1574,7 +1779,7 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
             # Loudness: pass 1 measures the already-cut audio, pass 2 applies it linearly (more accurate)
             audio_filter = None
             if loudness is not None:
-                print(f"{MARKER_NORMALIZE} Measuring loudness (audio-only pass, no progress available)...")
+                print(f"{MARKER_NORMALIZE} Measuring loudness (audio-only pass)...")
                 target = f"I={loudness}:TP=-1.5:LRA=11"
                 measure_script = workdir / "measure.txt"
                 measure_script.write_text(
@@ -1583,11 +1788,18 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
                                         audio_only=True),
                     encoding="utf-8",
                 )
-                _, err = await _run_capture([
-                    ffmpeg, "-hide_banner", "-nostats", "-i", str(path),
+                measure_cmd = [
+                    ffmpeg, "-hide_banner", "-nostats",
+                    "-progress", "pipe:1", "-stats_period", "1",
+                    "-i", str(path),
                     "-filter_complex_script", str(measure_script),
                     "-map", "[a]", "-f", "null", "-",
-                ])
+                ]
+                _, err, _ = await _run_ffmpeg_with_progress(
+                    measure_cmd,
+                    output_duration,
+                    "Loudness analysis",
+                )
                 match = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", err, re.S)
                 try:
                     stats = json.loads(match.group(0))
@@ -1641,8 +1853,15 @@ async def _postprocess_video(path, ffmpeg_location=None, config=None):
             tail_args += [
                 "-map_metadata", "0",
                 "-map_chapters", str(len(sub_inputs) + 1) if meta_path else "-1",
-                str(out_path),
             ]
+            if config.get("title_remove_emojis", False):
+                tail_args += ["-metadata", f"title={_remove_emojis(path.stem)}"]
+                for key, value in format_tags.items():
+                    if isinstance(value, str):
+                        cleaned_value = _remove_emojis(value)
+                        if cleaned_value:
+                            tail_args += ["-metadata", f"{key}={cleaned_value}"]
+            tail_args += [str(out_path)]
 
             def make_cmd(crf):
                 """The complete final-encode command for one CRF value."""
@@ -1697,6 +1916,12 @@ def _build_download_args(url, title, config, auth_args, ffmpeg_path, output_temp
     prefix = _detect_episode_prefix(title)
     if prefix:
         prefix_args = ["--replace-in-metadata", "title", "^", prefix]
+    if config.get("title_remove_emojis", False):
+        prefix_args.extend([
+            "--replace-in-metadata", "title", _EMOJI_RE.pattern, "",
+            "--replace-in-metadata", "description", _EMOJI_RE.pattern, "",
+            "--replace-in-metadata", "artist", _EMOJI_RE.pattern, "",
+        ])
  
     args = [
         "yt-dlp",
@@ -1732,6 +1957,9 @@ def _build_download_args(url, title, config, auth_args, ffmpeg_path, output_temp
     if config.get("embed_metadata"):
         args.append("--embed-metadata")
  
+    if config.get("mark_watched"):
+        args.append("--mark-watched")
+    
     # SponsorBlock is only MARKED here (as chapters); _postprocess_video does the frame-accurate cut
     if config.get("sponsorblock_enabled"):
         sb_categories = [c for c in config.get("sponsorblock_categories", [])
@@ -1767,6 +1995,19 @@ async def _read_output_lines(stream):
         else:
             buffer.extend(chunk)
  
+async def _extension_close_tab(url: str) -> str:
+    """Send closeTab message to extension if the URL is a YouTube video. Success / Error Code."""
+    command = {
+        "action": "closeTab",
+        "url": url
+    }
+    code = ""
+    try:
+        code = await send_extension_command(command)
+    except Exception as e:
+        return f"Error: {e}"
+    return "Success"
+
 async def _run_ytdlp(args, config):
     """Run yt-dlp; returns (exit code, last output lines).
     The tail is kept even in quiet mode, so a failure always carries yt-dlp's own error text (H5)."""
@@ -1788,16 +2029,30 @@ async def _run_ytdlp(args, config):
 
     def print_status(message):
         clear_progress_line()
-        print(message)
+        print(message, flush=True)
 
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT
     )
+    last_output_at = time.monotonic()
+
+    async def report_idle():
+        while True:
+            await asyncio.sleep(YTDLP_IDLE_STATUS_SECONDS)
+            idle_seconds = time.monotonic() - last_output_at
+            if idle_seconds >= YTDLP_IDLE_STATUS_SECONDS:
+                print_status(
+                    f"[YT-DLP] Still running; no new output for {int(idle_seconds)}s "
+                    "(waiting for download, metadata, or post-processing)."
+                )
+
+    heartbeat_task = asyncio.create_task(report_idle())
  
     try:
         async for line in _read_output_lines(proc.stdout):
+            last_output_at = time.monotonic()
             decoded_line = line.decode(errors="ignore").rstrip()
 
             if not decoded_line.startswith(MARKER_DOWNLOAD):
@@ -1832,10 +2087,10 @@ async def _run_ytdlp(args, config):
                     print_status(f"[YT-DLP] Fixup: {decoded_line}")
 
                 elif decoded_line:
-                    print_status(decoded_line)
+                    print_status(f"[YT-DLP] Generic: {decoded_line}")
 
             elif decoded_line.startswith(("ERROR", "WARNING")):
-                print(decoded_line)
+                print(f"[ERROR] {decoded_line}")
 
         if progress_width:
             sys.stdout.write("\n")
@@ -1845,6 +2100,9 @@ async def _run_ytdlp(args, config):
     except asyncio.CancelledError:
         await _stop_process(proc)
         raise
+    finally:
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
     return rc, "\n".join(tail)
  
  
@@ -1858,7 +2116,7 @@ async def _download_async(url, database, title, config=None, auth_args=None):
     download_logger = Logger()
  
     # yt-dlp writes into a staging dir; only finished, encoded files ever appear in the library
-    template = Path(config["output_template"])
+    template = Path(config["output_dir"]) / config["output_template"]
     final_dir = template.parent
     staging_dir = final_dir / ".staging"
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -1917,6 +2175,7 @@ async def _download_async(url, database, title, config=None, auth_args=None):
     _, ffprobe_resolved = _resolve_ffmpeg_tools(ffmpeg_resolved)
     video_resolution = None
     try:
+        print(f"{MARKER_INFO} Inspecting downloaded file with FFprobe...")
         for downloaded in downloaded_files:
             source = Path(downloaded)
             if source.is_file():
@@ -1931,6 +2190,7 @@ async def _download_async(url, database, title, config=None, auth_args=None):
     final_paths = []
     for num, downloaded in enumerate(downloaded_files):
         source = Path(downloaded)
+        source = _sanitize_downloaded_name(source, config)
         source_size = source.stat().st_size
         encoding_started = time.monotonic()
         encoded = await _postprocess_video(source, ffmpeg_resolved, config)
@@ -1967,6 +2227,16 @@ async def _download_async(url, database, title, config=None, auth_args=None):
     print(f"\n{MARKER_DOWNLOAD}Finished downloading: {url}")
     database.set_filepath(url, str(final_paths[0]))
     database.update_status(url, "completed")
+    
+    mark_watched = config.get("mark_watched", False)
+    
+    
+    if mark_watched:
+        _ytdlp_mark_watched(url, auth_args)
+        
+    if CLOSE_TAB_MODE in ("download", "both"):
+        await _extension_close_tab(url)
+
     return {
         'status': 'downloaded',
         'saved_bytes': saved_bytes,

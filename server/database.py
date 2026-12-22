@@ -45,14 +45,17 @@ class Database:
                 url TEXT UNIQUE,
                 status TEXT,
                 added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                filepath TEXT
+                filepath TEXT,
+                queue_position INTEGER
             )
             """
         )
-        # migrate databases created before the filepath column existed
+        # Migrate databases created before these columns existed.
         columns = [row[1] for row in self._execute("PRAGMA table_info(videos)")[0]]
         if "filepath" not in columns:
             self._execute("ALTER TABLE videos ADD COLUMN filepath TEXT")
+        if "queue_position" not in columns:
+            self._execute("ALTER TABLE videos ADD COLUMN queue_position INTEGER")
 
     def get_status(self, url: str):
         rows, _ = self._execute("SELECT status FROM videos WHERE url = ?", (url,))
@@ -72,8 +75,27 @@ class Database:
         self._execute("UPDATE videos SET filepath = ? WHERE url = ?", (filepath, url))
 
     def get_queued(self):
-        rows, _ = self._execute("SELECT url FROM videos WHERE status = 'queued' ORDER BY id")
+        rows, _ = self._execute(
+            "SELECT url FROM videos WHERE status = 'queued' "
+            "ORDER BY queue_position IS NULL, queue_position, id"
+        )
         return [row[0] for row in rows]
+
+    def update_queue_order(self, urls: list[str]):
+        with _lock:
+            self.conn.executemany(
+                "UPDATE videos SET queue_position = ? "
+                "WHERE url = ? AND status = 'queued'",
+                ((position, url) for position, url in enumerate(urls)),
+            )
+            self.conn.commit()
+    
+    def remove_from_queue(self, url: str):
+        self._execute(
+            "UPDATE videos SET status = 'removed', queue_position = NULL "
+            "WHERE url = ? AND status = 'queued'",
+            (url,),
+        )
 
     def is_done(self, url: str):
         """True if the video finished and its output file (if one was recorded) still exists."""
@@ -101,3 +123,11 @@ class Database:
             "UPDATE videos SET status = 'queued' WHERE status = 'downloading'"
         )
         return rowcount
+
+    def get_failed(self):
+        rows, _ = self._execute("SELECT url FROM videos WHERE status != 'completed' AND status != 'downloaded' ORDER BY id")
+        return [row[0] for row in rows]
+
+    def get_successful(self):
+        rows, _ = self._execute("SELECT url FROM videos WHERE status = 'completed' OR status = 'downloaded' ORDER BY id")
+        return [row[0] for row in rows]

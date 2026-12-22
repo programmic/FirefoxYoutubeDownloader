@@ -1,54 +1,67 @@
-# Server connection.
+
+["server connection"]
 host = "127.0.0.1"
 port = 8765
-show_config_on_startup = true
-progress = true # Show yt-dlp progress on one continuously updated terminal line.
-ytdlp_verbal = true # Enable verbose yt-dlp output for debugging.
-simple_progress = false # Cuts a good part of terminal output
 
-# Queue and download behavior.
+["verbosity"]
+show_config_on_startup = false
+progress = true # Show yt-dlp progress on one continuously updated terminal line.
+ytdlp_verbal = false # Enable verbose yt-dlp output for debugging.
+simple_progress = false # Cuts a good part of terminal output
+stats_interval = 300 # Seconds between permanent status lines during a full encode; 0 = off.
+print_command = false # Print the yt-dlp command line to the terminal for debugging.
+
+["file_sorting_and_cleanup"]
+remove_old_age_seconds = 864000 # When run with --remove_old, files older than this many seconds are moved to the `old` subdirectory. 0 = disable.
+
+["queue_and_download_behavior"]
 download_timeout = 0 # Seconds per video; 0 = no limit (H1).
 max_concurrent_downloads = 1
 
-# Authentication and cookies.
+["authentication_and_cookies"]
 browser_name = "firefox"
 cookies_file = "" # Optional exported cookies file path. Leave empty to disable.
 cookies_from_browser = true
 
-# Video and audio format selection.
+["video_and_audio_format_selection"]
 max_resolution = "1920x1080" # Height (1080), yt format (1920p), or resolution (1920x1080).
+max_video_fps = 29.97 # 0 = no limit. If the source is higher, it will be downsampled to this.
 
-# Final encode: one ffmpeg pass performs the SponsorBlock cut, loudnorm,
-# and compression.
-audio_bitrate = "96k" # Opus.
-avoid_size_increase = true # Never publish a result larger than the download: short CRF search, then one full encode. Off: one encode at video_crf, any size.
-on_size_fail = "keep_source" # If even max_crf is not smaller than the download: "keep_source" | "fail" | "encode_anyway".
-crf_search_only = false # true = only run the CRF search, print the table, keep the download. For calibration.
-crf_search_samples = 6 # Sample clips per CRF trial, spread over the video. 0 = no search (the first full encode is the measurement).
-crf_search_seconds = 10 # Length of each sample clip. Longer = more accurate but slower.
-max_encode_attempts = 3 # Full encodes per video (the CRF search normally makes 1 enough).
-stats_interval = 300 # Seconds between permanent status lines during a full encode; 0 = off.
-# Calibration run (about 10-15 min per video, nothing is encoded in full): temporarily set
-#   max_crf = 50, crf_search_only = true
-# queue one video and read the "Attempts" table to see which CRF gives which size, then pick your real max_crf.
+["video_encoding_and_compression"]
 compress = true
-ffmpeg_threads = 0 # 0 lets FFmpeg use the available CPU; set a positive value to cap it.
-merge_final = true
-normalize_audio = -16 # LUFS (-30..-5). Remove the key to disable.
 video_codec = "hevc" # "av1" | "hevc" | "h264".
 video_pixel_format = "yuv420p" # "yuv420p10le" = 10-bit | "yuv420p" = 8-bit.
 video_crf = 25 # AV1 ~30-34, HEVC ~24-28, H.264 ~21-24; lower = bigger/better. Your preferred quality: kept whenever the result is smaller than the download.
 max_crf = 32 # WORST quality you accept. CRF is raised above video_crf only as far as needed to end up smaller than the download, never above this. (Was spelled max_CRF; TOML keys are case-sensitive.)
-video_preset = 4
-max_video_fps = 29.97 # 0 = no limit. If the source is higher, it will be downsampled to this.
+video_preset = "slow" # "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "medium" | "slow" | "slower" | "veryslow" | "placebo". Lower = better quality, slower. Expect diminishing returns below "slow". For AV1, "medium" is the slowest that is practical for most users.
+ffmpeg_threads = 0 # 0 lets FFmpeg use the available CPU; set a positive value to cap it.
 
-# Download output and bookkeeping.
-# Max 150 bytes of title so Windows paths stay valid (H11).
-output_template = "E:/downloads/%(title).150B.%(ext)s"
-archive_file = "archive.txt" # Not yet used by the current worker.
+["output_size_management"]
+avoid_size_increase = true # Target a result no larger than the download; the time-based tolerance below may allow a small overage.
+on_size_fail = "keep_source" # "keep_source" | "fail" | "encode_anyway".
+size_tolerance_per_30m = 3.0 # Extra allowed size in percent per 30 minutes of full encoding time (3 = 3%).
+size_tolerance_max = 20.0 # Maximum extra allowed size in percent (20 = 20%); also relaxes the live abort cutoff.
+
+["crf_search_and_encoding_attempts"]
+crf_search_only = false # true = only run the CRF search, print the table, keep the download. For calibration.
+crf_search_samples = 6 # Sample clips per CRF trial, spread over the video. 0 = no search (the first full encode is the measurement).
+crf_search_seconds = 15 # Length of each sample clip. Longer = more accurate but slower.
+max_encode_attempts = 3 # Full encodes per video (the CRF search normally makes 1 enough).
+
+["audio_processing"]
+audio_bitrate = "96k" # Opus.
+normalize_audio = -16 # LUFS (-30..-5). Remove the key to disable.
+
+["final_output_and_merging"]
+merge_final = true
+
+["download_output_and_bookkeeping"]
+output_dir = "E:/downloads"
+output_template = "%(title).150B.%(ext)s"
+title_remove_emojis = true
 database_file = "downloads.db"
 
-# Subtitle and metadata post-processing.
+["subtitle_and_metadata_post_processing"]
 embed_chapters = true
 embed_metadata = true
 embed_subtitles = true
@@ -56,8 +69,8 @@ embed_thumbnail = true
 subtitle_languages = ["en", "de"]
 write_subtitles = true
 
-# SponsorBlock post-processing.
-sb_force_keyframe_at_cut = true # Slow: cuts require a re-encode.
+["sponsorblock_post_processing"]
+sponsorblock_enabled = true
 sponsorblock_categories = [
   "sponsor",
   "selfpromo",
@@ -65,19 +78,21 @@ sponsorblock_categories = [
   "intro",
   "outro",
 ]
-sponsorblock_enabled = true
+sb_force_keyframe_at_cut = true # Slow: cuts require a re-encode.
 
-# UI and browser behavior.
-close_tab_on_success = false # Not yet used by the current worker.
-print_command = false
+
+["ui_and_browser_behavior"]
+close_tab_on_success = true
+close_tab_on = "both" # "enqueue" | "download" | "both"
 
 # Optional extra allowed Origins, e.g. if the extension sends from a content script.
 # allowed_origins = ["https://www.youtube.com"]
 
+["external_tools"]
 # External tools. For data security reasons, will also resolve aliases from .env: By inputting .env/<path> here, it will be replaced with the actual path from the .env file.
 ffmpeg_loc = ".env/FFMPEG"
 ffprobe_loc = ".env/FFPROBE"
 js_runtime_loc = ".env/JSRUNTIME"
 
-
-mark_watched = false # Not yet implemented.
+["watch_history_behavior"]
+mark_watched = false

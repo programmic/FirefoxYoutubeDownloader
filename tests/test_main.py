@@ -4,6 +4,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +16,65 @@ if str(ROOT) not in sys.path:
 
 import app_nano
 from server import download_worker
+from server import state as server_state
+
+
+class TestCloseTabMode(unittest.TestCase):
+    def test_close_tab_mode_is_always_a_string(self):
+        self.assertEqual(
+            server_state._resolve_close_tab_mode({
+                "close_tab_on_success": True,
+                "close_tab_on": "enqueue",
+            }),
+            "enqueue",
+        )
+        self.assertEqual(
+            server_state._resolve_close_tab_mode({
+                "close_tab_on_success": True,
+                "close_tab_on": "invalid",
+            }),
+            "none",
+        )
+        self.assertEqual(
+            server_state._resolve_close_tab_mode({
+                "close_tab_on_success": False,
+                "close_tab_on": "download",
+            }),
+            "none",
+        )
+
+
+class TestExtensionConnectionWait(unittest.IsolatedAsyncioTestCase):
+    async def test_registering_extension_releases_wait(self):
+        with patch.object(server_state, "extension_clients", set()), patch.object(
+            server_state, "extension_clients_lock", asyncio.Lock()
+        ), patch.object(
+            server_state, "extension_connected_event", asyncio.Event()
+        ):
+            await server_state.register_extension(object())
+            self.assertTrue(await server_state.wait_for_extension(timeout=0.01))
+
+    async def test_wait_returns_false_after_timeout(self):
+        with patch.object(
+            server_state, "extension_connected_event", asyncio.Event()
+        ):
+            self.assertFalse(await server_state.wait_for_extension(timeout=0.001))
+
+
+class TestEnqueueCloseTabCommand(unittest.IsolatedAsyncioTestCase):
+    async def test_enqueue_mode_sends_extension_action(self):
+        url = "https://www.youtube.com/watch?v=abcdefghijk"
+        with patch.object(app_nano.state, "queue", asyncio.Queue()), patch.object(
+            app_nano.state, "CLOSE_TAB_MODE", "enqueue"
+        ), patch.object(app_nano.db, "get_status", return_value=None), patch.object(
+            app_nano.db, "is_done", return_value=False
+        ), patch.object(app_nano.db, "add_video", return_value=True), patch.object(
+            app_nano, "send_extension_command", new=AsyncMock(return_value={"success": True})
+        ) as send_command:
+            result = await app_nano._enqueue_url(url)
+
+        self.assertEqual(result["status"], "queued")
+        send_command.assert_awaited_once_with({"action": "closeTab", "url": url})
 
 
 class TestAppNano(unittest.TestCase):
@@ -59,10 +119,363 @@ class TestAppNano(unittest.TestCase):
                     ],
                 )
 
+
+    def test_try_get_title_uses_cached_title_lookup(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch(
+            'server.download_worker._load_title_from_databank',
+            return_value='Cached title',
+        ) as load_title:
+            title = app_nano._try_get_title(url)
+
+        self.assertEqual(title, 'Cached title')
+        load_title.assert_called_once_with(url)
+
+    def test_try_get_title_logs_expected_cache_errors(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch(
+            'server.download_worker._load_title_from_databank',
+            side_effect=ValueError('invalid cached data'),
+        ), patch('builtins.print') as log:
+            title = app_nano._try_get_title(url)
+
+        self.assertIsNone(title)
+        log.assert_called_once_with(
+            '[SYSTEM] Error occurred while trying to get title: invalid cached data',
+        )
+
+    def test_try_get_title_fetches_and_caches_missing_title(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch(
+            'server.download_worker._load_title_from_databank',
+            return_value=None,
+        ), patch(
+            'server.download_worker._fetch_video_title',
+            return_value='Fetched title',
+        ) as fetch_title, patch(
+            'server.download_worker._write_title_to_databank',
+        ) as write_title, patch('builtins.print'):
+            title = app_nano._try_get_title(url, fetch=True)
+
+        self.assertEqual(title, 'Fetched title')
+        fetch_title.assert_called_once_with(url)
+        write_title.assert_called_once_with(url, 'Fetched title')
+
+    def test_try_get_title_returns_none_when_fetch_falls_back_to_url(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch(
+            'server.download_worker._load_title_from_databank',
+            return_value=None,
+        ), patch(
+            'server.download_worker._fetch_video_title',
+            return_value=url,
+        ), patch(
+            'server.download_worker._write_title_to_databank',
+        ) as write_title, patch('builtins.print'):
+            title = app_nano._try_get_title(url, fetch=True)
+
+        self.assertIsNone(title)
+        write_title.assert_not_called()
+
+    def test_queue_overview_passes_url_to_title_lookup(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch.object(app_nano.db, 'get_queued', return_value=[url]), \
+                patch('app_nano._try_get_title', return_value='Cached title') as get_title, \
+                patch('builtins.input'), patch('app_nano.sys.exit'):
+            app_nano._parse_args(['--queue'])
+
+        get_title.assert_called_once_with(url, fetch=False)
+
+    def test_queue_fetch_mode_requests_missing_titles(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch.object(app_nano.db, 'get_queued', return_value=[url]), \
+                patch('app_nano._try_get_title', return_value='Fetched title') as get_title, \
+                patch('builtins.input'), patch('app_nano.sys.exit'):
+            app_nano._parse_args(['--queue', 'fetch'])
+
+        get_title.assert_called_once_with(url, fetch=True)
+
+    def test_mark_successful_entries_watched_runs_entries_in_parallel(self):
+        entries = ['video-1', 'video-2']
+        barrier = threading.Barrier(len(entries))
+
+        def mark_watched(_entry):
+            barrier.wait(timeout=5)
+
+        with patch.object(app_nano.db, 'get_successful', return_value=entries), \
+                patch('app_nano._ytdlp_mark_watched', side_effect=mark_watched), \
+                patch('builtins.print'):
+            app_nano._mark_successful_entries_watched()
+
+
+class TestQueueEditor(unittest.TestCase):
+    def test_remove_requires_confirmation(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch.object(app_nano.db, 'get_queued', return_value=[url]), \
+                patch('app_nano._try_get_title', return_value='Video'), \
+                patch('builtins.input', side_effect=['remove 0', 'n', 'exit']), \
+                patch.object(app_nano.db, 'remove_from_queue') as remove:
+            app_nano._edit_queue()
+
+        remove.assert_not_called()
+
+    def test_confirmed_remove_removes_selected_video(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch.object(app_nano.db, 'get_queued', return_value=[url]), \
+                patch('app_nano._try_get_title', return_value='Video'), \
+                patch('builtins.input', side_effect=['remove 0', 'y', 'exit']), \
+                patch.object(app_nano.db, 'remove_from_queue') as remove:
+            app_nano._edit_queue()
+
+        remove.assert_called_once_with(url)
+
+    def test_invalid_index_does_not_remove_video_or_ask_confirmation(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch.object(app_nano.db, 'get_queued', return_value=[url]), \
+                patch('app_nano._try_get_title', return_value='Video'), \
+                patch('builtins.input', side_effect=['remove 1', 'exit']) as user_input, \
+                patch.object(app_nano.db, 'remove_from_queue') as remove:
+            app_nano._edit_queue()
+
+        remove.assert_not_called()
+        self.assertEqual(user_input.call_count, 2)
+
+
+class TestRemoveOldFiles(unittest.TestCase):
+    def test_parse_age_string_returns_seconds(self):
+        self.assertEqual(app_nano.parse_age_string('2d12h'), 216000)
+        self.assertEqual(app_nano.parse_age_string('45m'), 2700)
+        self.assertEqual(app_nano.parse_age_string('30s'), 30)
+        self.assertEqual(app_nano.parse_age_string('120'), 120)
+
+    def test_parse_age_string_rejects_empty_input(self):
+        with self.assertRaises(ValueError):
+            app_nano.parse_age_string('')
+
+    def test_move_old_files_uses_seconds_from_duration(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            now = 1_000_000
+            old_file = pathlib.Path(tmp_dir) / 'old.mp4'
+            recent_file = pathlib.Path(tmp_dir) / 'recent.mp4'
+            old_file.touch()
+            recent_file.touch()
+            os.utime(old_file, (now - 3601, now - 3601))
+            os.utime(recent_file, (now - 3599, now - 3599))
+
+            with patch.dict(
+                app_nano.CONFIG,
+                {
+                    'output_dir': tmp_dir,
+                    'remove_old_age_seconds': 3600,
+                },
+                clear=False,
+            ), patch('app_nano.time.time', return_value=now):
+                app_nano.move_old_files(age_threshold_seconds='1h')
+
+            self.assertTrue((pathlib.Path(tmp_dir) / 'old' / old_file.name).exists())
+            self.assertTrue(recent_file.exists())
+
+    def test_move_old_files_uses_configured_threshold_in_seconds(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            now = 1_000_000
+            old_file = pathlib.Path(tmp_dir) / 'old.mp4'
+            recent_file = pathlib.Path(tmp_dir) / 'recent.mp4'
+            old_file.touch()
+            recent_file.touch()
+            os.utime(old_file, (now - 61, now - 61))
+            os.utime(recent_file, (now - 59, now - 59))
+
+            with patch.dict(
+                app_nano.CONFIG,
+                {
+                    'output_dir': tmp_dir,
+                    'remove_old_age_seconds': 60,
+                },
+                clear=False,
+            ), patch('app_nano.time.time', return_value=now):
+                app_nano.move_old_files()
+
+            self.assertTrue((pathlib.Path(tmp_dir) / 'old' / old_file.name).exists())
+            self.assertTrue(recent_file.exists())
+
 class TestDownloadWorkerAsync(unittest.IsolatedAsyncioTestCase):
+    async def test_ffmpeg_progress_runner_updates_time_based_progress(self):
+        class FakeProgressBar:
+            instance = None
+
+            def __init__(self, total, **_kwargs):
+                self.total = total
+                self.n = 0
+                FakeProgressBar.instance = self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def update(self, amount):
+                self.n += amount
+
+        async def fake_stream(_cmd, on_progress):
+            on_progress({"out_time_us": "5000000"})
+            return 0, "", False
+
+        with patch(
+            "server.download_worker._run_ffmpeg_stream",
+            new=AsyncMock(side_effect=fake_stream),
+        ), patch("server.download_worker.tqdm", FakeProgressBar):
+            result = await download_worker._run_ffmpeg_with_progress(
+                ["ffmpeg"],
+                10,
+                "Loudness analysis",
+            )
+
+        self.assertEqual(result, (0, "", False))
+        self.assertEqual(FakeProgressBar.instance.total, 10)
+        self.assertEqual(FakeProgressBar.instance.n, 5)
+
+    def test_remove_emojis_preserves_text_and_normalizes_spacing(self):
+        cleaned = download_worker._remove_emojis(
+            "  Road 🚀 Trip 🎉 — Summer 2026  "
+        )
+        self.assertEqual(cleaned, "Road Trip — Summer 2026")
+
+    def test_download_args_remove_emojis_when_enabled(self):
+        args = download_worker._build_download_args(
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "A 🎉 title",
+            {
+                "title_remove_emojis": True,
+                "max_resolution": "1080p",
+                "progress": False,
+                "embed_metadata": True,
+            },
+            [],
+            None,
+            pathlib.Path("E:/downloads") / "%(title).150B.%(ext)s",
+            "paths.txt",
+        )
+
+        self.assertIn("--replace-in-metadata", args)
+        self.assertIn("title", args)
+        self.assertIn(download_worker._EMOJI_RE.pattern, args)
+
     def test_format_percentage_supports_padding(self):
         self.assertEqual(download_worker._format_percentage(0.823, width=6), '82%   ')
         self.assertEqual(download_worker._format_percentage(1.0), '100%')
+
+    async def test_run_ffmpeg_frame_progress_uses_supported_tqdm_format_fields(self):
+        async def fake_stream(_cmd, on_progress):
+            on_progress({'frame': '5'})
+            return 0, '', False
+
+        output = StringIO()
+        with patch(
+            'server.download_worker._run_ffmpeg_stream',
+            new=AsyncMock(side_effect=fake_stream),
+        ), patch('server.download_worker.sys.stdout', output):
+            stats = await download_worker._run_ffmpeg(
+                ['ffmpeg'],
+                duration=1,
+                total_frames=10,
+            )
+
+        self.assertEqual(stats['frames'], 5)
+        self.assertIn('(-5 frames remaining)', output.getvalue())
+
+    def test_size_tolerance_grows_per_30_minutes_and_is_capped(self):
+        settings = download_worker._size_tolerance_settings({})
+
+        self.assertAlmostEqual(download_worker._size_tolerance(1800, settings), 0.03)
+        self.assertAlmostEqual(download_worker._size_tolerance(7200, settings), 0.12)
+        self.assertAlmostEqual(download_worker._size_tolerance(18000, settings), 0.20)
+
+    def test_size_tolerance_settings_use_percent_values(self):
+        settings = download_worker._size_tolerance_settings({
+            "size_tolerance_per_30m": 5,
+            "size_tolerance_max": 25,
+        })
+
+        self.assertAlmostEqual(download_worker._size_tolerance(1800, settings), 0.05)
+        self.assertAlmostEqual(download_worker._size_tolerance(7200, settings), 0.20)
+        self.assertAlmostEqual(download_worker._size_tolerance(18000, settings), 0.25)
+
+    async def test_long_encode_accepts_output_within_time_based_size_tolerance(self):
+        async def fake_encode(*_args, **kwargs):
+            kwargs['out_path'].write_bytes(b'x' * 1060)
+            return {
+                'aborted': False,
+                'projected': 1060,
+                'fraction': 1.0,
+                'size': 1060,
+                'frames': 1000,
+                'wall': 3600,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_path = pathlib.Path(tmp_dir) / 'encoded.mkv'
+            with patch(
+                'server.download_worker._run_ffmpeg',
+                new=AsyncMock(side_effect=fake_encode),
+            ) as run_ffmpeg, patch('server.download_worker.sys.stdout', StringIO()):
+                outcome, message = await download_worker._encode_to_size_target(
+                    config={
+                        'video_codec': 'h264',
+                        'video_crf': 22,
+                        'max_crf': 30,
+                        'max_encode_attempts': 2,
+                    },
+                    ctx={'output_duration': 3600, 'ref_size': 1000},
+                    make_cmd=lambda _crf: ['ffmpeg'],
+                    windows=[],
+                    out_path=out_path,
+                    total_frames=1000,
+                )
+
+        self.assertEqual(outcome, 'accepted')
+        self.assertIn('within the 106% time-based size allowance', message)
+        run_ffmpeg.assert_awaited_once()
+
+    async def test_live_abort_cutoff_grows_with_elapsed_encode_time(self):
+        class FakeProgressBar:
+            def __init__(self, total, **_kwargs):
+                self.total = total
+                self.n = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def update(self, amount):
+                self.n += amount
+
+            def set_postfix_str(self, *_args, **_kwargs):
+                pass
+
+        async def fake_stream(_cmd, on_progress):
+            aborted = on_progress({'frame': '300', 'total_size': '375'})
+            return 0, '', aborted
+
+        with patch(
+            'server.download_worker._run_ffmpeg_stream',
+            new=AsyncMock(side_effect=fake_stream),
+        ), patch('server.download_worker.tqdm', FakeProgressBar), patch(
+            'server.download_worker.time.monotonic',
+            side_effect=[0, 7200, 7201],
+        ), patch('server.download_worker.sys.stdout', StringIO()):
+            stats = await download_worker._run_ffmpeg(
+                ['ffmpeg'],
+                duration=1000,
+                total_frames=1000,
+                abort_above=1150,
+                size_tolerance=(0.03, 0.20),
+            )
+
+        self.assertFalse(stats['aborted'])
+        self.assertEqual(stats['projected'], 1250)
 
     async def test_ytdlp_progress_updates_one_terminal_line(self):
         class OutputStream:
@@ -85,6 +498,29 @@ class TestDownloadWorkerAsync(unittest.IsolatedAsyncioTestCase):
             await download_worker._run_ytdlp(['yt-dlp'], {'progress': True})
 
         self.assertEqual(output.getvalue().count('\n'), 1)
+
+    async def test_ytdlp_reports_when_output_is_idle(self):
+        class OutputStream:
+            async def read(self, _size):
+                await asyncio.sleep(0.01)
+                return b""
+
+        process = MagicMock(
+            stdout=OutputStream(),
+            returncode=0,
+            wait=AsyncMock(),
+        )
+        output = StringIO()
+        with patch(
+            "server.download_worker.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ), patch(
+            "server.download_worker.YTDLP_IDLE_STATUS_SECONDS",
+            0.001,
+        ), patch("server.download_worker.sys.stdout", output):
+            await download_worker._run_ytdlp(["yt-dlp"], {"progress": True})
+
+        self.assertIn("[YT-DLP] Still running", output.getvalue())
 
     async def test_video_resolution_uses_ffprobe(self):
         process = MagicMock(returncode=0)
@@ -182,6 +618,19 @@ class TestDownloadWorkerAsync(unittest.IsolatedAsyncioTestCase):
                 {'max_video_fps': 0},
             ),
             '60',
+        )
+
+    def test_invalid_max_video_fps_falls_back_to_source_rate(self):
+        with patch('server.download_worker.tout') as log:
+            frame_rate = download_worker._resolve_frame_rate(
+                {'r_frame_rate': '60/1'},
+                {'max_video_fps': 'invalid'},
+            )
+
+        self.assertEqual(frame_rate, '60')
+        log.assert_called_once_with(
+            download_worker.MARKER_ENCODE,
+            'max_video_fps (0) is not positive; using source frame rate (60).',
         )
 
     def test_video_frame_count_uses_ffprobe_frame_fields(self):

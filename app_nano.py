@@ -1,14 +1,10 @@
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
+from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from server.config import CONFIG
-from server.database import Database
-import server.download_worker
-import server.state as state
-import server.queue_manager as queue_manager
 import sys
 import subprocess
 import tempfile
@@ -16,14 +12,25 @@ import json
 import argparse
 import ctypes
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import signal
 import sys
-
-import os
 import hmac
 import uuid
+
+import server.state as state
+import server.download_worker
+import server.queue_manager as queue_manager
+from server.config import CONFIG
+from server.database import Database
 from server.config import CONFIG, API_TOKEN
+from server.state import (
+    register_extension,
+    send_extension_command,
+    unregister_extension,
+    pending_extension_commands
+)
 
 db = Database()
 shutdown_on_idle_minutes = None
@@ -81,8 +88,13 @@ async def _enqueue_url(url: str):
         except Exception as e:
             print(f"Failed to put {url} on queue: {e}")
 
-    return {"status": "queued", "url": url}
+    if state.CLOSE_TAB_MODE in ("enqueue", "both"):
+        # If the extension requested to close the tab after enqueueing, send a command back to it.
+        print(await send_extension_command({"action": "closeTab", "url": url}))
+    else:
+        print(f"[ENQUEUE] Queued {url} - no closeTab command sent (CLOSE_TAB_MODE={state.CLOSE_TAB_MODE}, {type(state.CLOSE_TAB_MODE)})")
 
+    return {"status": "queued", "url": url}
 
 @asynccontextmanager
 async def lifespan(app):
@@ -93,6 +105,7 @@ async def lifespan(app):
         state.queue = asyncio.Queue()
     # store running loop for thread-safe scheduling
     state.loop = asyncio.get_running_loop()
+    state.reset_extension_connection_event()
 
     # The queue lives in memory, the DB doesn't: rebuild it after a restart/crash (H2)
     interrupted = db.reset_interrupted()
@@ -163,6 +176,65 @@ def _system_idle_seconds():
     tick_count = ctypes.windll.kernel32.GetTickCount()
     return max(0.0, (tick_count - info.dwTime) / 1000.0)
 
+def parse_age_string(age_str) -> int:
+    """Convert a duration like 2d12h or a number of seconds to seconds.
+
+    Args:
+        age_str (str): A duration using d, h, m, and s units, or seconds as an integer.
+
+    Raises:
+        ValueError: If the age string is invalid.
+
+    Returns:
+        int: The age in seconds.
+    """
+    import re
+    pattern = r'(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?'
+    age_str = age_str.strip()
+    if age_str.isdigit():
+        return int(age_str)
+
+    match = re.fullmatch(pattern, age_str)
+    if not match or not any(part is not None for part in match.groups()):
+        raise ValueError(f"Invalid age string: {age_str}")
+    days, hours, minutes, seconds = (int(x) if x else 0 for x in match.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+def move_old_files(age_threshold_seconds="default"):
+    """Move files older than the age threshold (in seconds) to target_dir/old."""
+
+    if age_threshold_seconds == "default":
+        age_threshold_seconds = CONFIG.get("remove_old_age_seconds", 30 * 24 * 60 * 60)
+    elif isinstance(age_threshold_seconds, str):
+        age_threshold_seconds = parse_age_string(age_threshold_seconds)
+
+    if age_threshold_seconds <= 0:
+        print("[SYSTEM] --remove_old is disabled (age threshold <= 0).")
+        return
+
+    source_dir = CONFIG.get("output_dir", ".")
+
+    old_dir = Path(source_dir) / "old"
+    old_dir.mkdir(exist_ok=True)
+
+    now = time.time()
+    threshold_seconds = age_threshold_seconds
+
+    moved_count = 0
+    for file_path in Path(source_dir).iterdir():
+        if file_path.is_file():
+            file_age = now - file_path.stat().st_mtime
+            if file_age > threshold_seconds:
+                new_path = old_dir / file_path.name
+                try:
+                    print(f"[SYSTEM] Moving {file_path} to {new_path}")
+                    file_path.rename(new_path)
+                    moved_count += 1
+                except Exception as e:
+                    print(f"[SYSTEM] Failed to move {file_path} to {new_path}: {e}")
+
+    print(f"[SYSTEM] Moved {moved_count} old file(s) to {old_dir}.")
+
 
 async def _shutdown_when_idle():
     idle_seconds = shutdown_on_idle_minutes * 60
@@ -190,6 +262,85 @@ async def _shutdown_when_idle():
         subprocess.run(["shutdown", "/s", "/t", "0"], check=False)
         return
 
+def _try_get_title(url: str, fetch: bool = False) -> str | None:
+    """Return the cached title, optionally fetching and caching a missing title."""
+    try:
+        return server.download_worker._get_or_fetch_title(url, fetch=fetch)
+    except (AttributeError, OSError, TypeError, ValueError) as e:
+        print(f"[SYSTEM] Error occurred while trying to get title: {e}")
+        return None
+
+def _edit_queue():
+    """Accept a few simple commands to edit the queue.
+    Currently accepted commands:
+    - remove <url / index>: Remove a URL from the queue by its URL or index.
+    - move <url / index> <new_index>: Move a URL to a new position in the queue.
+    - exit: Exit the queue editor.
+    """
+    curr_queue = db.get_queued()
+    if not curr_queue:
+        print("[SYSTEM] Queue is empty.")
+        return
+    
+    while True:
+        print("\nCurrent queue:")
+        for idx, url in enumerate(curr_queue):
+            title = _try_get_title(url, fetch=False)
+            print(f"{idx}: {url} - {title if title else 'Title not found'}")
+        
+        command = input("\nEnter command (remove <url/index>, move <url/index> <new_index>, exit): ").strip()
+        if command.lower() == "exit":
+            break
+        
+        parts = command.split()
+        if len(parts) < 2:
+            print("[SYSTEM] Invalid command. Please provide a valid command.")
+            continue
+        
+        action = parts[0].lower()
+        target = parts[1]
+        
+        if action == "remove":
+            url_to_remove = None
+            try:
+                index = int(target)
+                if 0 <= index < len(curr_queue):
+                    url_to_remove = curr_queue[index]
+                else:
+                    print("[SYSTEM] Invalid index.")
+            except ValueError:
+                if target in curr_queue:
+                    url_to_remove = target
+                else:
+                    print("[SYSTEM] URL not found in the queue.")
+
+            if url_to_remove is not None:
+                confirmation = input(
+                    f"[SYSTEM] Remove {url_to_remove} from the queue? [y/N]: "
+                ).strip().lower()
+                if confirmation in ("y", "yes"):
+                    db.remove_from_queue(url_to_remove)
+                    curr_queue.remove(url_to_remove)
+                    print(f"[SYSTEM] Removed {url_to_remove} from the queue.")
+                else:
+                    print("[SYSTEM] Removal cancelled.")
+        
+        elif action == "move" and len(parts) == 3:
+            try:
+                index = int(target)
+                new_index = int(parts[2])
+                if 0 <= index < len(curr_queue) and 0 <= new_index < len(curr_queue):
+                    url_to_move = curr_queue.pop(index)
+                    curr_queue.insert(new_index, url_to_move)
+                    db.update_queue_order(curr_queue)
+                    print(f"[SYSTEM] Moved {url_to_move} to position {new_index}.")
+                else:
+                    print("[SYSTEM] Invalid index or new index.")
+            except ValueError:
+                print("[SYSTEM] Invalid indices provided.")
+        
+        else:
+            print("[SYSTEM] Unknown command.")
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser()
@@ -203,25 +354,120 @@ def _parse_args(argv=None):
         "-q",
         "--queue",
         action="store_true",
-        help="instead of running the server, display a short overview of the current queue and exit",
+        help="display a short overview of the current queue and exit. if used with the fetch sideword, every title not pre-stored in the database will be fetched and cached, then the queue will be displayed and the program will exit.",
+    )
+    parser.add_argument(
+        "queue_mode",
+        nargs="?",
+        choices=["fetch"],
+        default=None,
+        help=argparse.SUPPRESS,
     )
     
+    parser.add_argument(
+        "--remove_old",
+        nargs="?",
+        const="default",
+        default=None,
+        help="Move old downloaded files into the `old` subdirectory. Optionally specify a threshold in seconds or as a duration (e.g. 172800 or 2d12h).",
+    )
+
+    parser.add_argument(
+        "--db_list_failed",
+        action="store_true",
+        help="List all failed database entries and exit.",
+    )
     
+    parser.add_argument(
+        "--mark_successful_from_db",
+        action="store_true",
+        help="YTDLP-mark all successful entries from the database as watched and exit.",
+    )
+    
+    parser.add_argument(
+        "--edit_queue",
+        "-eq",
+        action="store_true",
+        help="Edit the download queue and exit.",
+    )
+
+
     args = parser.parse_args(argv)
     if args.shutdown_on_idle is not None and args.shutdown_on_idle <= 0:
         parser.error("--shutdown_on_idle must be greater than zero")
-        
+
+    args.queue_fetch = args.queue_mode == "fetch"
     if args.queue:
         # display queue and exit
         try:
             queued = db.get_queued()
             print(f"Current queue ({len(queued)} items):")
             for url in queued:
-                print(" -", url)
+                title = _try_get_title(url, fetch=args.queue_fetch)
+                print(" -", str(url).replace("https://www.youtube.com/watch?v=", "") + ":", title if title else "")
+            # wait for any input to allow the user to read the queue before the console closes
+            input("Press Enter to exit...")
         except Exception as e:
             print("Failed to retrieve queue:", e)
         sys.exit(0)
+
+    if args.remove_old is not None:
+        try:
+            move_old_files(age_threshold_seconds=args.remove_old)
+        except Exception as e:
+            print("Failed to remove old files:", e)
+        sys.exit(0)
+
+    if args.db_list_failed:
+        _list_failed_entries()
+        sys.exit()
+    
+    if args.mark_successful_from_db:
+        _mark_successful_entries_watched()
+        sys.exit()
+
+    if args.edit_queue:
+        _edit_queue()
+        sys.exit()
+
     return args
+
+def _list_failed_entries():
+    """Get all failed entries from the database and print them."""
+    failed = db.get_failed()
+    if not failed:
+        print("No failed entries found.")
+        return
+    print(f"Failed entries ({len(failed)}):")
+    get_titles = []
+    for entry in failed:
+        # print(f" - {entry.url}: {entry.error}")
+        if len(entry) == 43:
+            get_titles.append(entry)
+    if get_titles:
+        print("\nFetching titles for failed entries:")
+        for url in get_titles:
+            title = _try_get_title(url, fetch=True)
+            print(f" - {url}: {title if title else 'Title not found'}")
+
+def _mark_successful_entries_watched():
+    """Mark all successful entries from the database as watched."""
+    successful = db.get_successful()
+    if not successful:
+        print("No successful entries found.")
+        return
+    print(f"Marking {len(successful)} successful entries as watched:")
+    with ThreadPoolExecutor(max_workers=min(4, len(successful))) as executor:
+        futures = {}
+        for entry in successful:
+            print(entry)
+            future = executor.submit(server.download_worker._ytdlp_mark_watched, entry)
+            futures[future] = entry
+
+        for future in as_completed(futures):
+            entry = futures[future]
+            future.result()
+            print(f" - {entry} marked as watched.")
 
 
 def _configure_shutdown_on_idle(argv=None):
@@ -257,7 +503,6 @@ async def enqueue(request: Request):
     # Single-url enqueue (backwards-compatible)
     url = data.get("url")
     if url:
-        print(f"Received URL: {url}")
         return await _enqueue_url(url)
 
     # Bulk enqueue for immediate queueing (no selection)
@@ -450,6 +695,41 @@ async def debug_db():
         return {"error": str(e)}
     return {"queued_count": len(queued), "items": queued}
 
+
+@app.websocket("/ws")
+async def extension_websocket(websocket: WebSocket):
+    await websocket.accept()
+    await register_extension(websocket)
+
+    print("[WebSocket] Extension connected")
+
+    try:
+        while True:
+            message = await websocket.receive_json()
+
+            if message.get("action") == "commandResult":
+                command_id = message.get("commandId")
+
+                pending = pending_extension_commands.get(command_id)
+
+                if pending and pending["websocket"] is websocket:
+                    future = pending["future"]
+
+                    if not future.done():
+                        future.set_result({
+                            "success": message.get("success", False),
+                            "result": message.get("result"),
+                            "error": message.get("error")
+                        })
+
+            elif message.get("action") == "pong":
+                print("[WebSocket] Extension alive")
+
+    except WebSocketDisconnect:
+        print("[WebSocket] Extension disconnected")
+
+    finally:
+        await unregister_extension(websocket)
 
 if __name__ == "__main__":
     args = _parse_args()

@@ -3,6 +3,7 @@ import re
 import sys
 from pathlib import Path
 from statistics import mean
+from server import config as config_module
 
 # ANSI colors
 GREEN = "\033[92m"
@@ -12,6 +13,9 @@ CYAN = "\033[96m"
 BOLD = "\033[1m"
 DIM = "\033[2m"
 RESET = "\033[0m"
+
+config = getattr(config_module, "CONFIG", {})
+
 
 def color_ratio(ratio):
     if ratio < 75:

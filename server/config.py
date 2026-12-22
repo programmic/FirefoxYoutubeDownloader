@@ -21,9 +21,21 @@ API_TOKEN = os.environ.get("API_TOKEN") or None
 CONFIG_PATH = BASE_DIR / "config.toml"
 NAME_DATABANK_PATH = BASE_DIR / "name_databank.json"
 
+
+def _flatten_config(config):
+    """Flatten TOML sections into the flat key lookup used by the application."""
+    flattened = {}
+    for key, value in config.items():
+        if isinstance(value, dict):
+            flattened.update(value)
+        else:
+            flattened[key] = value
+    return flattened
+
+
 with open(CONFIG_PATH, "rb") as f:
     try:
-        CONFIG = tomllib.load(f)
+        CONFIG = _flatten_config(tomllib.load(f))
     except tomllib.TOMLDecodeError as e:
         raise RuntimeError(f"Error reading config file: {e}") from e
 
@@ -80,7 +92,7 @@ def reload_config():
     The dict is updated IN PLACE: modules that did `from config import CONFIG`
     would otherwise keep a stale copy forever (H7)."""
     with open(CONFIG_PATH, 'rb') as f:
-        new_config = tomllib.load(f)
+        new_config = _flatten_config(tomllib.load(f))
     CONFIG.clear()
     CONFIG.update(new_config)
     return CONFIG

@@ -22,7 +22,6 @@ import pathlib
 import re
 
 from . import config as server_config
-from .download_worker import _fetch_video_title as _fetch_title
 try:
     import tqdm
     _tqdm = tqdm.tqdm
@@ -31,11 +30,8 @@ except Exception:
     
 from urllib.parse import urlparse, parse_qs
 
-from .download_worker import (
-    _fetch_video_title as _fetch_title,
-    _load_title_from_databank,
-    _write_title_to_databank,
-)
+from .download_worker import _get_or_fetch_title
+from .thumbnails import ThumbnailRows
 from urllib.parse import quote
 
 
@@ -123,21 +119,11 @@ def _post_selected_to_server(signal, selected):
 def _get_title(url):
     url = _process_url(url)
 
-    # _load_title_from_databank returns None for missing/"NA" entries, so those get re-fetched
-    title = _load_title_from_databank(url)
-
-    if not title:
-        title = _fetch_title(url)
-
-        if title and title != url and title.strip().upper() not in {"NA", "N/A", "NONE"}:
-            _write_title_to_databank(url, title)
-
+    title = _get_or_fetch_title(url, fetch=True)
     return title or url
 
 
-def show_selection_window(signal, urls):
-    print("[SELECT]  Fetching video titles...\n")
-
+def _fetch_titles_in_parallel(urls):
     titles = [None] * len(urls)
 
     with ThreadPoolExecutor(max_workers=10) as executor:
@@ -154,6 +140,13 @@ def show_selection_window(signal, urls):
         ):
             i = futures[future]
             titles[i] = future.result()
+
+    return titles
+
+
+def show_selection_window(signal, urls):
+    print("[SELECT]  Fetching video titles...\n")
+    titles = _fetch_titles_in_parallel(urls)
     print()
 
     root = ctk.CTk()
@@ -169,6 +162,7 @@ def show_selection_window(signal, urls):
     sf = ctk.CTkScrollableFrame(main, width=680, height=380)
     sf.pack(fill='both', expand=True)
 
+    thumbnails = ThumbnailRows(root, sf)
     check_items = []
     for title, url in zip(titles, urls):
         var = tk.BooleanVar(value=True)
@@ -177,11 +171,7 @@ def show_selection_window(signal, urls):
         item_frame = ctk.CTkFrame(sf, fg_color="#0b0f14")
         item_frame.pack(fill='x', pady=6, padx=4)
 
-        cb = ctk.CTkCheckBox(item_frame, text=display_title, variable=var)
-        cb.pack(side='top', anchor='w')
-
-        small = ctk.CTkLabel(item_frame, text=url, font=ctk.CTkFont(size=11), text_color="#9fbfe6")
-        small.pack(side='top', anchor='w', padx=(26, 0))
+        thumbnails.add(item_frame, display_title, url, var)
 
         check_items.append((var, url))
 
@@ -201,6 +191,8 @@ def show_selection_window(signal, urls):
 
     deselect_all_btn = ctk.CTkButton(btn_frame, text="Deselect All", command=deselect_all, width=140)
     deselect_all_btn.pack(side='left', padx=6)
+
+    thumbnails.make_toggle(btn_frame).pack(side='left', padx=6)
 
     def on_enqueue():
         selected = [url for var, url in check_items if var.get()]
@@ -224,4 +216,6 @@ def show_selection_window(signal, urls):
     enqueue_btn = ctk.CTkButton(btn_frame, text="Enqueue Selected", command=on_enqueue, width=180)
     enqueue_btn.pack(side='right', padx=6)
 
+    thumbnails.start()
     root.mainloop()
+    thumbnails.close()
