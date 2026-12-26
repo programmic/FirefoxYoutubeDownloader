@@ -39,6 +39,7 @@ ffmpeg_threads = 0 # 0 lets FFmpeg use the available CPU; set a positive value t
 ["output_size_management"]
 avoid_size_increase = true # Target a result no larger than the download; the time-based tolerance below may allow a small overage.
 on_size_fail = "keep_source" # "keep_source" | "fail" | "encode_anyway".
+base_size_tolerance = 5.0 # Extra allowed size in percent (3 = 3%). The time-based tolerance below is added to this.
 size_tolerance_per_30m = 3.0 # Extra allowed size in percent per 30 minutes of full encoding time (3 = 3%).
 size_tolerance_max = 20.0 # Maximum extra allowed size in percent (20 = 20%); also relaxes the live abort cutoff.
 

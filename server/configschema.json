@@ -258,6 +258,15 @@
                     "encode_anyway"
                 ]
             },
+            "base_size_tolerance": {
+                "type": "float",
+                "label": "Base size tolerance",
+                "description": "Base size tolerance increase in percent",
+                "tooltip": "As size prediction is not perfect, this allows for a percentage increase in size. For example, if set to 10, a video can be up to 10% larger than the specified size before being considered a failure and being reencoded.",
+                "default": 5,
+                "min": 0,
+                "max": 100
+            },
             "size_tolerance_per_30m": {
                 "type": "float",
                 "label": "Size tolerance per 30min",

@@ -199,14 +199,24 @@ class TestAppNano(unittest.TestCase):
         entries = ['video-1', 'video-2']
         barrier = threading.Barrier(len(entries))
 
-        def mark_watched(_entry):
+        auth_args = ['--cookies-from-browser', 'firefox']
+
+        def mark_watched(_entry, _auth_args):
             barrier.wait(timeout=5)
 
         with patch.object(app_nano.db, 'get_successful', return_value=entries), \
-                patch('app_nano._ytdlp_mark_watched', side_effect=mark_watched), \
+                patch(
+                    'server.download_worker._build_ytdlp_auth_args',
+                    return_value=auth_args,
+                ) as build_auth_args, \
+                patch(
+                    'server.download_worker._ytdlp_mark_watched',
+                    side_effect=mark_watched,
+                ), \
                 patch('builtins.print'):
             app_nano._mark_successful_entries_watched()
 
+        build_auth_args.assert_called_once_with(app_nano.CONFIG)
 
 class TestQueueEditor(unittest.TestCase):
     def test_remove_requires_confirmation(self):
@@ -387,28 +397,31 @@ class TestDownloadWorkerAsync(unittest.IsolatedAsyncioTestCase):
     def test_size_tolerance_grows_per_30_minutes_and_is_capped(self):
         settings = download_worker._size_tolerance_settings({})
 
-        self.assertAlmostEqual(download_worker._size_tolerance(1800, settings), 0.03)
-        self.assertAlmostEqual(download_worker._size_tolerance(7200, settings), 0.12)
-        self.assertAlmostEqual(download_worker._size_tolerance(18000, settings), 0.20)
+        self.assertAlmostEqual(download_worker._size_tolerance(0, settings), 0.05)
+        self.assertAlmostEqual(download_worker._size_tolerance(1800, settings), 0.08)
+        self.assertAlmostEqual(download_worker._size_tolerance(7200, settings), 0.17)
+        self.assertAlmostEqual(download_worker._size_tolerance(18000, settings), 0.25)
 
     def test_size_tolerance_settings_use_percent_values(self):
         settings = download_worker._size_tolerance_settings({
+            "base_size_tolerance": 4,
             "size_tolerance_per_30m": 5,
             "size_tolerance_max": 25,
         })
 
-        self.assertAlmostEqual(download_worker._size_tolerance(1800, settings), 0.05)
-        self.assertAlmostEqual(download_worker._size_tolerance(7200, settings), 0.20)
-        self.assertAlmostEqual(download_worker._size_tolerance(18000, settings), 0.25)
+        self.assertAlmostEqual(download_worker._size_tolerance(0, settings), 0.04)
+        self.assertAlmostEqual(download_worker._size_tolerance(1800, settings), 0.09)
+        self.assertAlmostEqual(download_worker._size_tolerance(7200, settings), 0.24)
+        self.assertAlmostEqual(download_worker._size_tolerance(18000, settings), 0.29)
 
     async def test_long_encode_accepts_output_within_time_based_size_tolerance(self):
         async def fake_encode(*_args, **kwargs):
-            kwargs['out_path'].write_bytes(b'x' * 1060)
+            kwargs['out_path'].write_bytes(b'x' * 1090)
             return {
                 'aborted': False,
-                'projected': 1060,
+                'projected': 1090,
                 'fraction': 1.0,
-                'size': 1060,
+                'size': 1090,
                 'frames': 1000,
                 'wall': 3600,
             }
@@ -434,7 +447,7 @@ class TestDownloadWorkerAsync(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(outcome, 'accepted')
-        self.assertIn('within the 106% time-based size allowance', message)
+        self.assertIn('within the 111% configured size allowance', message)
         run_ffmpeg.assert_awaited_once()
 
     async def test_live_abort_cutoff_grows_with_elapsed_encode_time(self):
@@ -471,7 +484,7 @@ class TestDownloadWorkerAsync(unittest.IsolatedAsyncioTestCase):
                 duration=1000,
                 total_frames=1000,
                 abort_above=1150,
-                size_tolerance=(0.03, 0.20),
+                size_tolerance=(0.0, 0.03, 0.20),
             )
 
         self.assertFalse(stats['aborted'])

@@ -85,6 +85,7 @@ _ABORT_MIN_FRACTION = 0.30    # earliest progress at which a hopeless full encod
 _ABORT_MIN_DURATION = 600     # ... and only for videos this long (s); the muxer buffers a few seconds of output, which skews the live size of short files
 _ABORT_MARGIN = 1.15          # ... when its projected size exceeds the limit by this factor
 _SIZE_TOLERANCE_INTERVAL = 1800.0
+_DEFAULT_BASE_SIZE_TOLERANCE = 5.0
 _DEFAULT_SIZE_TOLERANCE_PER_30M = 3.0
 _DEFAULT_SIZE_TOLERANCE_MAX = 20.0
 _SAMPLE_MAX_SHARE = 0.40      # sample clips may cover at most this share of the video
@@ -754,14 +755,15 @@ def _config_number(config, name, default, kind=float, minimum=None):
 
 def _size_tolerance_settings(config):
     return (
+        _config_number(config, "base_size_tolerance", _DEFAULT_BASE_SIZE_TOLERANCE, float, 0.0) / 100.0,
         _config_number(config, "size_tolerance_per_30m", _DEFAULT_SIZE_TOLERANCE_PER_30M, float, 0.0) / 100.0,
         _config_number(config, "size_tolerance_max", _DEFAULT_SIZE_TOLERANCE_MAX, float, 0.0) / 100.0,
     )
 
 
 def _size_tolerance(elapsed, settings):
-    per_30m, maximum = settings
-    return min(elapsed / _SIZE_TOLERANCE_INTERVAL * per_30m, maximum)
+    base, per_30m, maximum = settings
+    return base + min(elapsed / _SIZE_TOLERANCE_INTERVAL * per_30m, maximum)
 
 
 def _resolve_crf_range(config):
@@ -1618,7 +1620,7 @@ async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, to
             if ratio <= limit_ratio:
                 return finish("accepted", f"CRF {crf}: {ratio:.0%} of the source.")
             return finish("accepted", f"CRF {crf}: {ratio:.0%} of the source, within the "
-                                      f"{acceptance_limit:.0%} time-based size allowance.")
+                                      f"{acceptance_limit:.0%} configured size allowance.")
 
         if crf >= max_crf or attempt >= max_attempts:
             if not stats["aborted"] and accept_oversized:
@@ -1626,10 +1628,10 @@ async def _encode_to_size_target(*, config, ctx, make_cmd, windows, out_path, to
                                           f"(on_size_fail = encode_anyway).")
             why = "max_crf reached" if crf >= max_crf else f"max_encode_attempts ({max_attempts}) used up"
             return finish("rejected", f"{why}; the encode at CRF {crf} is {ratio:.0%} of the source "
-                                      f"(time-based limit {acceptance_limit:.0%}).")
+                                      f"(configured size limit {acceptance_limit:.0%}).")
 
         next_crf = min(max(math.ceil(model.crf_for(goal) - 1e-9), crf + 1), max_crf)
-        tout(f"{MARKER_ENCODE} Above the time-based size allowance (would be {ratio:.0%}, allowed {acceptance_limit:.0%}, that is {ratio - acceptance_limit:.0%} over); next try at CRF {next_crf} "
+        tout(f"{MARKER_ENCODE} Above the configured size allowance (would be {ratio:.0%}, allowed {acceptance_limit:.0%}, that is {ratio - acceptance_limit:.0%} over); next try at CRF {next_crf} "
              "(calibrated with the real result).")
         crf = next_crf
 
@@ -2039,14 +2041,16 @@ async def _run_ytdlp(args, config):
     last_output_at = time.monotonic()
 
     async def report_idle():
+        _tmp_already_reported = False
         while True:
             await asyncio.sleep(YTDLP_IDLE_STATUS_SECONDS)
             idle_seconds = time.monotonic() - last_output_at
             if idle_seconds >= YTDLP_IDLE_STATUS_SECONDS:
                 print_status(
-                    f"[YT-DLP] Still running; no new output for {int(idle_seconds)}s "
+                    f"{'\b' if _tmp_already_reported else ''}[YT-DLP] Still running; no new output for {str(int(idle_seconds)):>3}s "
                     "(waiting for download, metadata, or post-processing)."
                 )
+                _tmp_already_reported = True
 
     heartbeat_task = asyncio.create_task(report_idle())
  

@@ -1,4 +1,6 @@
 import asyncio
+import copy
+import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi import WebSocket, WebSocketDisconnect
@@ -36,6 +38,37 @@ db = Database()
 shutdown_on_idle_minutes = None
 shutdown_monitor_task = None
 worker_task = None
+
+MARKER_UVICORN  = f"{'[UVICORN]':<15}"
+class SuppressUvicornOutputFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        match message:
+            case msg if "WebSocket /ws" in message:
+                print(f"{MARKER_UVICORN} {message}")
+                return False
+            case msg if "connection open" in message:
+                return False
+            case msg if "connection closed" in message:
+                return False
+            case msg if "POST /enqueue HTTP/1.1" in message:
+                return False
+        return True
+
+
+def _get_uvicorn_log_config():
+    from uvicorn.config import LOGGING_CONFIG
+
+    log_config = copy.deepcopy(LOGGING_CONFIG)
+    log_config["filters"] = {
+        "suppress_accepted_websocket": {
+            "()": SuppressUvicornOutputFilter,
+        }
+    }
+    log_config["handlers"]["default"]["filters"] = [
+        "suppress_accepted_websocket"
+    ]
+    return log_config
 
 class CmdRequest(BaseModel):
     cmd: str
@@ -457,11 +490,16 @@ def _mark_successful_entries_watched():
         print("No successful entries found.")
         return
     print(f"Marking {len(successful)} successful entries as watched:")
+    auth_args = server.download_worker._build_ytdlp_auth_args(CONFIG)
     with ThreadPoolExecutor(max_workers=min(4, len(successful))) as executor:
         futures = {}
         for entry in successful:
-            print(entry)
-            future = executor.submit(server.download_worker._ytdlp_mark_watched, entry)
+            # print(entry)
+            future = executor.submit(
+                server.download_worker._ytdlp_mark_watched,
+                entry,
+                auth_args,
+            )
             futures[future] = entry
 
         for future in as_completed(futures):
@@ -739,4 +777,9 @@ if __name__ == "__main__":
     print("Starting the downloader server.")
     print("Use: python app_nano.py [--shutdown_on_idle MINUTES]")
     import uvicorn
-    uvicorn.run(app, host=CONFIG["host"], port=CONFIG["port"])
+    uvicorn.run(
+        app,
+        host=CONFIG["host"],
+        port=CONFIG["port"],
+        log_config=_get_uvicorn_log_config(),
+    )
