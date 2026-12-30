@@ -18,8 +18,8 @@ API_TOKEN = os.environ.get("API_TOKEN") or None
 
 
 
-CONFIG_PATH = BASE_DIR / "config.toml"
-NAME_DATABANK_PATH = BASE_DIR / "name_databank.json"
+CONFIG_PATH = BASE_DIR / "data/config.toml"
+LEGACY_TITLE_CACHE_PATH = BASE_DIR / "data/name_databank.json"
 
 
 def _flatten_config(config):

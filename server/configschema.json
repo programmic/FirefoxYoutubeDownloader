@@ -357,6 +357,20 @@
                 "description": "Whether to merge the final video and audio into a single file",
                 "tooltip": "If enabled, the system will merge the final video and audio into a single file. If disabled, the video and audio will be kept separate.",
                 "default": true
+            },
+            "skip_existing": {
+                "type": "boolean",
+                "label": "Skip existing",
+                "description": "Whether to skip downloading if the output file already exists",
+                "tooltip": "If enabled, the system will skip downloading if the output file already exists. If disabled, it will overwrite the existing file or append a number to the filename.",
+                "default": true
+            },
+            "overwrite_existing": {
+                "type": "boolean",
+                "label": "Overwrite existing",
+                "description": "Whether to overwrite existing files in the output directory",
+                "tooltip": "If enabled, the system will overwrite existing files in the output directory. If disabled, it will append a number to the filename instead.",
+                "default": false
             }
         }
     },

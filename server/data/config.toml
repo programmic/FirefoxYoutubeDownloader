@@ -55,6 +55,8 @@ normalize_audio = -16 # LUFS (-30..-5). Remove the key to disable.
 
 ["final_output_and_merging"]
 merge_final = true
+skip_existing = true
+overwrite_existing = false # Overwrite existing files in the output directory. If false, will append a number to the filename instead.
 
 ["download_output_and_bookkeeping"]
 output_dir = "E:/downloads"

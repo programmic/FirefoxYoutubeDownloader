@@ -3,6 +3,9 @@ import sqlite3
 import threading
 from pathlib import Path
 
+import sqlglot
+from sqlglot import exp
+
 from server.config import CONFIG
 
 # Resolve relative to the project root, not the current working directory (H13)
@@ -50,12 +53,62 @@ class Database:
             )
             """
         )
+        self._execute(
+            """
+            CREATE TABLE IF NOT EXISTS video_names (
+                video_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL
+            )
+            """
+        )
+        self._execute(
+            """
+            CREATE TABLE IF NOT EXISTS database_migrations (
+                name TEXT PRIMARY KEY
+            )
+            """
+        )
         # Migrate databases created before these columns existed.
         columns = [row[1] for row in self._execute("PRAGMA table_info(videos)")[0]]
         if "filepath" not in columns:
             self._execute("ALTER TABLE videos ADD COLUMN filepath TEXT")
         if "queue_position" not in columns:
             self._execute("ALTER TABLE videos ADD COLUMN queue_position INTEGER")
+
+    def get_video_name(self, video_id: str):
+        rows, _ = self._execute(
+            "SELECT title FROM video_names WHERE video_id = ?",
+            (video_id,),
+        )
+        return rows[0][0] if rows else None
+
+    def set_video_name(self, video_id: str, title: str):
+        self._execute(
+            """
+            INSERT INTO video_names (video_id, title) VALUES (?, ?)
+            ON CONFLICT(video_id) DO UPDATE SET title = excluded.title
+            """,
+            (video_id, title),
+        )
+
+    def import_legacy_video_names(self, names: dict[str, str]):
+        with _lock:
+            migration_name = "legacy_name_databank_v1"
+            applied = self.conn.execute(
+                "SELECT 1 FROM database_migrations WHERE name = ?",
+                (migration_name,),
+            ).fetchone()
+            if applied:
+                return
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO video_names (video_id, title) VALUES (?, ?)",
+                names.items(),
+            )
+            self.conn.execute(
+                "INSERT INTO database_migrations (name) VALUES (?)",
+                (migration_name,),
+            )
+            self.conn.commit()
 
     def get_status(self, url: str):
         rows, _ = self._execute("SELECT status FROM videos WHERE url = ?", (url,))
@@ -108,6 +161,14 @@ class Database:
         # rows from older versions have no filepath: trust the status
         return not filepath or Path(filepath).is_file()
 
+    def has_existing_file(self, url: str):
+        """True when the database records an output file for this URL and it still exists."""
+        rows, _ = self._execute(
+            "SELECT filepath FROM videos WHERE url = ?",
+            (url,),
+        )
+        return bool(rows and rows[0][0] and Path(rows[0][0]).is_file())
+
     def claim(self, url: str):
         """Atomically mark a video as 'downloading'. False if someone else already did (H12)."""
         _, rowcount = self._execute(
@@ -124,10 +185,62 @@ class Database:
         )
         return rowcount
 
+    def validate_sql_command(self, command: str):
+        """Check if the SQL command is a read-only SELECT statement.
+
+        Args:
+            command (str): The SQL command to validate.
+
+        Returns:
+            bool: True if the command is read-only, False otherwise.
+        """
+
+        if not command or not command.strip():
+            return False
+
+        try:
+            statements = sqlglot.parse(command)
+
+            if not statements:
+                return False
+
+            for statement in statements:
+                if statement is None or not isinstance(statement, exp.Query):
+                    return False
+
+                # Reject SELECT INTO and locking clauses.
+                if statement.find(exp.Into) or statement.find(exp.Lock):
+                    return False
+
+            return True
+
+        except sqlglot.errors.ParseError:
+            return False
+
+
+    def get_custom(self, command:str) -> list[tuple]:
+        """Returns the rows of a custom SQL command.
+
+        Args:
+            command (str): The SQL command to execute.
+
+        Returns:
+            list[tuple]: The rows returned by the SQL command.
+        """
+        if self.validate_sql_command(command):
+            rows, _ = self._execute(command)
+            return rows
+        else:
+            raise ValueError("Invalid SQL command. Only read-only SELECT statements are allowed.")
+
     def get_failed(self):
         rows, _ = self._execute("SELECT url FROM videos WHERE status != 'completed' AND status != 'downloaded' ORDER BY id")
         return [row[0] for row in rows]
 
     def get_successful(self):
         rows, _ = self._execute("SELECT url FROM videos WHERE status = 'completed' OR status = 'downloaded' ORDER BY id")
+        return [row[0] for row in rows]
+    
+    def get_not_done(self):
+        rows, _ = self._execute("SELECT url FROM videos WHERE status != 'completed' AND status != 'downloaded' ORDER BY id")
         return [row[0] for row in rows]

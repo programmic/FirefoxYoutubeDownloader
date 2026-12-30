@@ -123,12 +123,12 @@ def _get_title(url):
     return title or url
 
 
-def _fetch_titles_in_parallel(urls):
+def _fetch_titles_in_parallel(urls, title_fetcher=_get_title):
     titles = [None] * len(urls)
 
     with ThreadPoolExecutor(max_workers=10) as executor:
         futures = {
-            executor.submit(_get_title, url): i
+            executor.submit(title_fetcher, url): i
             for i, url in enumerate(urls)
         }
 
@@ -139,7 +139,10 @@ def _fetch_titles_in_parallel(urls):
             unit="video"
         ):
             i = futures[future]
-            titles[i] = future.result()
+            try:
+                titles[i] = future.result()
+            except Exception as error:
+                print(f"[SELECT] Failed to fetch title for {urls[i]}: {error}")
 
     return titles
 

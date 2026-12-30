@@ -71,4 +71,4 @@ def clean_up_json_file(file_path: str):
         print("\nAbgebrochen. Es wurden keine Änderungen an der Datei vorgenommen.")
         
 if __name__ == "__main__":
-    clean_up_json_file(r"server\name_databank.json")
+    clean_up_json_file(r"server/data/name_databank.json")

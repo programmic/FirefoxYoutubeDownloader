@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from tqdm import tqdm
 
 from .state import send_extension_command, CLOSE_TAB_MODE, config
+from .terminal import install_terminal_output
  
 from . import database as db
 from . import config as config_module
@@ -45,14 +46,16 @@ MARKER_SOURCE    = f"{'[SOURCE]':<15}"
 MARKER_INFO      = f"{'[INFO]':<15}"
 MARKER_FFPROBE   = f"{'[FFPROBE]':<15}"
 MARKER_TITLE     = f"{'[TITLE]':<15}"
-MARKER_DATABANK  = f"{'[DATABANK]':<15}"
+MARKER_TITLE_CACHE = f"{'[TITLE CACHE]':<15}"
 MARKER_POSTPROCESS = f"{'[POSTPROCESS]':<15}"
 YTDLP_PROGRESS_MARKER = "[download]"
-YTDLP_IDLE_STATUS_SECONDS = 30
+YTDLP_IDLE_STATUS_SECONDS = 10
 _FINAL_CONTAINER = "mkv"            # holds AV1/HEVC + Opus + srt + chapters + cover cleanly
 _YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
-_DATABANK_LOCK = threading.Lock()
+_TITLE_CACHE_LOCK = threading.Lock()
+_LEGACY_TITLE_CACHE_IMPORTED = False
 _DOWNLOAD_SLOTS = None              # created lazily, see _get_download_slots()
+_TITLE_FETCH_TIMEOUT_SECONDS = 20
 _SRT_TIME_RE = re.compile(r"(\d+):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})")
 
 _EMOJI_RE = re.compile(
@@ -95,6 +98,8 @@ _PROGRESS_KEYS = {"frame", "fps", "bitrate", "total_size", "out_time_us", "out_t
 _WARNED_CONFIG = set()
 
 _CONFIG = config
+
+install_terminal_output()
 
 
 def tout(*msg, **kwargs) -> None:
@@ -314,10 +319,9 @@ def _normalize_url(url):
     return None
  
  
-def _databank_key(url):
-    """Databank key: the video ID for YouTube links, otherwise the stripped input.
-    Reads and writes MUST use the same key (H8: they didn't before)."""
-    url = url.strip()
+def _title_cache_key(url):
+    """Return a stable video ID for YouTube links, or the stripped input otherwise."""
+    url = str(url).strip()
     parsed = urlparse(url)
     if parsed.hostname == "youtu.be":
         return parsed.path.lstrip("/")
@@ -325,54 +329,98 @@ def _databank_key(url):
     return video_id or url
  
  
-def _load_title_from_databank(url):
-    databank_path = config_module.NAME_DATABANK_PATH
-    if not databank_path.is_file():
-        return None
-    try:
-        with _DATABANK_LOCK, open(databank_path, 'r', encoding='utf-8') as f:
-            databank = json.load(f)
-    except Exception:
-        return None
-    title = databank.get(_databank_key(url))
+def _import_legacy_title_cache():
+    """Import old JSON titles into SQLite without replacing titles already there."""
+    global _LEGACY_TITLE_CACHE_IMPORTED
+    with _TITLE_CACHE_LOCK:
+        if _LEGACY_TITLE_CACHE_IMPORTED:
+            return
+        _LEGACY_TITLE_CACHE_IMPORTED = True
+
+        legacy_path = config_module.LEGACY_TITLE_CACHE_PATH
+        if not legacy_path.is_file():
+            return
+
+        try:
+            with open(legacy_path, "r", encoding="utf-8") as f:
+                legacy_names = json.load(f)
+        except (OSError, json.JSONDecodeError) as error:
+            print(f"{MARKER_TITLE_CACHE} Could not import legacy title cache: {error}")
+            return
+
+        if not isinstance(legacy_names, dict):
+            print(f"{MARKER_TITLE_CACHE} Legacy title cache is not a JSON object; skipping import.")
+            return
+
+        names = {
+            _title_cache_key(key): title
+            for key, title in legacy_names.items()
+            if isinstance(key, str) and isinstance(title, str)
+        }
+        db.Database().import_legacy_video_names(names)
+
+
+def _load_title_from_database(url):
+    _import_legacy_title_cache()
+    title = db.Database().get_video_name(_title_cache_key(url))
     # yt-dlp prints "NA" for unknown titles; treat that as a miss so it gets re-fetched
     if not title or title.strip().upper() in {"NA", "N/A", "NONE"}:
         return None
     return title
  
  
-def _write_title_to_databank(url, title):
-    """Add one title to the databank: thread-safe, atomic, and never overwrites a file it couldn't read."""
-    path = Path(config_module.NAME_DATABANK_PATH)
-    with _DATABANK_LOCK:
-        databank = {}
-        if path.is_file():
-            try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    databank = json.load(f)
-            except Exception as e:
-                print(f"{MARKER_DATABANK} Unreadable, not overwriting it:", e)
-                return
-        databank[_databank_key(url)] = title
-        tmp_path = path.with_suffix(".json.tmp")
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            json.dump(databank, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)  # atomic: a crash can't leave half a file
+def _write_title_to_database(url, title):
+    _import_legacy_title_cache()
+    db.Database().set_video_name(_title_cache_key(url), title)
  
  
 # ---------------------------------------------------------------------------
 # Title fetching
 # ---------------------------------------------------------------------------
  
-def _fetch_video_title(url, conf_args=None): #used in download_worker.py and select.py
-    """Fetches the video title using yt-dlp.
-    Reroutes to `_fetch_video_title_async` to avoid blocking the FastAPI event loop."""
-    return asyncio.run(_fetch_video_title_async(url, conf_args=conf_args))
+def _fetch_video_title(url, conf_args=None):
+    """Fetch a video title, returning no title if the lookup fails."""
+    try:
+        return asyncio.run(_fetch_video_title_async(url, conf_args=conf_args))
+    except Exception as error:
+        print(f"{MARKER_TITLE} Title fetch failed for {url}: {error}")
+        return None
+
+
+async def _stop_title_fetch_process(proc, communicate_task, url):
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        await communicate_task
+    except Exception as error:
+        print(f"{MARKER_TITLE} Error while stopping title fetch for {url}: {error}")
+
+
+async def _communicate_title_process(proc, url):
+    communicate_task = asyncio.create_task(proc.communicate())
+    try:
+        return await asyncio.wait_for(
+            asyncio.shield(communicate_task),
+            timeout=_TITLE_FETCH_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        print(
+            f"{MARKER_TITLE} Title fetch timed out after "
+            f"{_TITLE_FETCH_TIMEOUT_SECONDS}s: {url}"
+        )
+        await _stop_title_fetch_process(proc, communicate_task, url)
+        return None
+    except asyncio.CancelledError:
+        await _stop_title_fetch_process(proc, communicate_task, url)
+        raise
  
  
 def _get_or_fetch_title(url, fetch=False):
     """Return a cached title, optionally fetching and persisting a valid one."""
-    title = _load_title_from_databank(url)
+    title = _load_title_from_database(url)
     if title or not fetch:
         return title
 
@@ -380,7 +428,7 @@ def _get_or_fetch_title(url, fetch=False):
     if not title or title == url or title.strip().upper() in {"NA", "N/A", "NONE"}:
         return None
 
-    _write_title_to_databank(url, title)
+    _write_title_to_database(url, title)
     return title
 
 
@@ -393,7 +441,7 @@ async def _fetch_video_title_async(url, conf_args=None):
     if "&list=" in url or "?list=" in url:
         return await _fetch_playlist_title_async(url, conf_args=conf_args)
  
-    cached_title = _load_title_from_databank(url)
+    cached_title = _load_title_from_database(url)
     if cached_title:
         _RUNTIME_TITLE_CACHE[url] = cached_title
         return cached_title
@@ -411,7 +459,10 @@ async def _fetch_video_title_async(url, conf_args=None):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        stdout, stderr = await proc.communicate()
+        result = await _communicate_title_process(proc, url)
+        if result is None:
+            return url
+        stdout, stderr = result
  
         if proc.returncode == 0:
             title = stdout.decode("utf-8", errors="replace").strip()
@@ -447,7 +498,10 @@ async def _fetch_playlist_title_async(url, conf_args=None):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE
     )
-    stdout, stderr = await proc.communicate()
+    result = await _communicate_title_process(proc, url)
+    if result is None:
+        return url
+    stdout, stderr = result
  
     if proc.returncode == 0:
         title = stdout.decode("utf-8", errors="replace").strip()
@@ -604,6 +658,33 @@ def _unique_path(path):
     return candidate
  
  
+def _move_final_output(source, target, overwrite_existing):
+    source, target = Path(source), Path(target)
+    if not overwrite_existing:
+        target = _unique_path(target)
+        shutil.move(str(source), str(target))
+        return target
+
+    if target.exists():
+        replacement = _unique_path(target.with_name(f".{target.name}.replacement"))
+        shutil.move(str(source), str(replacement))
+        try:
+            os.replace(replacement, target)
+        except OSError as error:
+            raise RuntimeError(
+                f"Could not replace {target}; the new output remains at {replacement}"
+            ) from error
+    else:
+        shutil.move(str(source), str(target))
+    return target
+
+
+def _should_skip_existing(url, database, config):
+    if not config.get("skip_existing", True):
+        return False
+    return database.is_done(url) or database.has_existing_file(url)
+
+
 def _get_download_slots():
     """One semaphore shared by the queue worker and runall(), so together they
     respect max_concurrent_downloads (H12)."""
@@ -936,6 +1017,13 @@ def _progress_elapsed(progress_data, duration):
     return None
 
 
+def _update_progress_bar(bar, amount):
+    remaining = max(bar.total - bar.n, 0)
+    increment = min(amount, remaining)
+    if increment > 0:
+        bar.update(increment)
+
+
 def _resolve_ffmpeg_tools(ffmpeg_location):
     """Return (ffmpeg, ffprobe) executables; falls back to PATH."""
     ffmpeg, ffprobe = "ffmpeg", "ffprobe"
@@ -1197,6 +1285,8 @@ async def _run_ffmpeg_with_progress(cmd, duration, description):
         desc=description,
         unit="s",
         dynamic_ncols=True,
+        bar_format="{desc}: {percentage:3.0f}%|{bar}| {n:,.0f}/{total:,.0f} s "
+                   "[{elapsed}<{remaining}, {rate_fmt}]",
         file=sys.stdout,
         leave=True,
     ) as bar:
@@ -1204,11 +1294,14 @@ async def _run_ffmpeg_with_progress(cmd, duration, description):
             nonlocal last_position
             elapsed = _progress_elapsed(progress, duration)
             if elapsed is not None and elapsed > last_position:
-                bar.update(elapsed - last_position)
+                _update_progress_bar(bar, elapsed - last_position)
                 last_position = elapsed
             return False
 
-        return await _run_ffmpeg_stream(cmd, on_progress=update_progress)
+        result = await _run_ffmpeg_stream(cmd, on_progress=update_progress)
+        if result[0] == 0:
+            _update_progress_bar(bar, bar.total - bar.n)
+        return result
 
 
 def _progress_size(progress, out_path):
@@ -1247,7 +1340,8 @@ async def _measure_samples(ctx, windows, crf, label):
     started = time.monotonic()
     sample_bytes = 0
     frames = 0
-    bar_format = "{desc}: {percentage:5.1f}%|{bar}| [{elapsed}<{remaining}] {postfix}"
+    bar_format = "{desc}: {percentage:5.2f}%|{bar}| {n:.0f}/{total_fmt} frames{postfix} [{elapsed}<{remaining}]"
+
     with tqdm(
         total=total_seconds, desc=f"{label} CRF {crf}", unit="s",
         dynamic_ncols=True, bar_format=bar_format, file=sys.stdout, leave=False,
@@ -1271,7 +1365,7 @@ async def _measure_samples(ctx, windows, crf, label):
                 nonlocal clip_done, clip_frames
                 elapsed = _progress_elapsed(progress, seconds)
                 if elapsed is not None and elapsed > clip_done:
-                    bar.update(elapsed - clip_done)
+                    _update_progress_bar(bar, elapsed - clip_done)
                     clip_done = elapsed
                 try:
                     clip_frames = int(progress.get("frame"))
@@ -1290,10 +1384,12 @@ async def _measure_samples(ctx, windows, crf, label):
                 clip.unlink(missing_ok=True)
                 raise RuntimeError(f"Sample encode failed (CRF {crf}, clip {number}/{len(windows)}):\n{tail[-800:]}")
             if clip_done < seconds:
-                bar.update(seconds - clip_done)
+                _update_progress_bar(bar, seconds - clip_done)
             sample_bytes += clip.stat().st_size
             frames += clip_frames
             clip.unlink(missing_ok=True)
+
+        _update_progress_bar(bar, bar.total - bar.n)
 
     wall = time.monotonic() - started
     predicted = sample_bytes / total_seconds * ctx["output_duration"] + ctx["audio_bytes"]
@@ -1368,7 +1464,7 @@ async def _run_ffmpeg(
             else:
                 position = None
             if position is not None and position > last_position:
-                bar.update(position - last_position)
+                _update_progress_bar(bar, position - last_position)
                 last_position = position
 
             fraction = bar.n / bar.total if bar.total else 0.0
@@ -1396,14 +1492,14 @@ async def _run_ffmpeg(
                 last_snapshot = now
                 spent = now - started
                 eta = spent * (1 - fraction) / fraction if fraction > 0 else None
-                line = (f"[{time.strftime('%H:%M:%S')}] {desc}: {fraction:.1%} | elapsed {_format_duration(spent)}"
-                        f" | ETA {_format_duration(eta)}")
+                line = (f"{desc} {time.strftime('%H:%M:%S')}: {fraction:>5.1%} | elapsed {_format_duration(spent):>13}"
+                        f" | ETA {_format_duration(eta):>13}")
                 if size is not None:
-                    line += f" | {_format_bytes(size)} written"
+                    line += f" | {_format_bytes(size):>8} written"
                 if projected:
-                    line += f" | projected {_format_bytes(projected)}"
+                    line += f" | projected {_format_bytes(projected):>8}"
                     if ref_size:
-                        line += f" = {projected / ref_size:.0%} of source"
+                        line += f" = {projected / ref_size:>4.0%} of source"
                 tqdm.write(line, file=sys.stdout)
 
             elapsed_tolerance = (
@@ -1430,8 +1526,7 @@ async def _run_ffmpeg(
             return stats
         if returncode == 0:
             # Finish cleanly despite small timestamp/rounding differences.
-            if bar.n < bar.total:
-                bar.update(bar.total - bar.n)
+            _update_progress_bar(bar, bar.total - bar.n)
             stats["fraction"] = 1.0
 
     if returncode != 0:
@@ -2045,11 +2140,14 @@ async def _run_ytdlp(args, config):
         while True:
             await asyncio.sleep(YTDLP_IDLE_STATUS_SECONDS)
             idle_seconds = time.monotonic() - last_output_at
+
             if idle_seconds >= YTDLP_IDLE_STATUS_SECONDS:
-                print_status(
-                    f"{'\b' if _tmp_already_reported else ''}[YT-DLP] Still running; no new output for {str(int(idle_seconds)):>3}s "
+                sys.stdout.write(
+                    f"\r\033[K[YT-DLP] Still running; no new output for "
+                    f"{int(idle_seconds):>3}s "
                     "(waiting for download, metadata, or post-processing)."
                 )
+                sys.stdout.flush()
                 _tmp_already_reported = True
 
     heartbeat_task = asyncio.create_task(report_idle())
@@ -2199,14 +2297,16 @@ async def _download_async(url, database, title, config=None, auth_args=None):
         encoding_started = time.monotonic()
         encoded = await _postprocess_video(source, ffmpeg_resolved, config)
         encoding_duration = time.monotonic() - encoding_started
-        final = _unique_path(final_dir / f"{source.stem}.{_FINAL_CONTAINER}")
- 
         encoded_size = encoded.stat().st_size
+        final = _move_final_output(
+            encoded,
+            final_dir / f"{source.stem}.{_FINAL_CONTAINER}",
+            config.get("overwrite_existing", False),
+        )
         saved_bytes += max(0, source_size - encoded_size)
         tout(f"{MARKER_ENCODE} {_format_bytes(source_size)} -> {_format_bytes(encoded_size)} "
               f"({encoded_size / max(source_size, 1):.0%} of the download)")
  
-        shutil.move(str(encoded), str(final))
         source.unlink(missing_ok=True)
         final_paths.append(final)
         print(f"{MARKER_POSTPROCESS} Completed {num + 1}/{len(downloaded_files)}: {final.name}")
@@ -2258,7 +2358,9 @@ async def download_video(url, conf_args=None):
         raise ValueError(f"Not a supported YouTube video URL: {url!r}")
  
     async with _get_download_slots():
-        if database.is_done(url):
+        if _should_skip_existing(url, database, config):
+            if database.has_existing_file(url):
+                database.update_status(url, "completed")
             print(f"{MARKER_DOWNLOAD}Skipping already downloaded video: {url}")
             return {'status': 'skipped', 'reason': 'already_downloaded', 'saved_bytes': 0}
         if not database.claim(url):

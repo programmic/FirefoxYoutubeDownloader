@@ -24,8 +24,9 @@ import uuid
 import server.state as state
 import server.download_worker
 import server.queue_manager as queue_manager
-from server.config import CONFIG
+from server.terminal import install_terminal_output
 from server.database import Database
+from server.select import _fetch_titles_in_parallel
 from server.config import CONFIG, API_TOKEN
 from server.state import (
     register_extension,
@@ -34,26 +35,33 @@ from server.state import (
     pending_extension_commands
 )
 
+install_terminal_output()
+
 db = Database()
 shutdown_on_idle_minutes = None
 shutdown_monitor_task = None
 worker_task = None
 
 MARKER_UVICORN  = f"{'[UVICORN]':<15}"
+MARKER_WEB_S    = f"{'[EXTENSION]':<15}"
 class SuppressUvicornOutputFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
-        match message:
-            case msg if "WebSocket /ws" in message:
-                print(f"{MARKER_UVICORN} {message}")
-                return False
-            case msg if "connection open" in message:
-                return False
-            case msg if "connection closed" in message:
-                return False
-            case msg if "POST /enqueue HTTP/1.1" in message:
-                return False
+        
+        if "WebSocket /ws" in message:
+            print(f"{MARKER_UVICORN} {message}")
+            return False
+            
+        suppressed_phrases = (
+            "connection open",
+            "connection closed",
+            "POST /enqueue HTTP/1.1",
+        )
+        if any(phrase in message for phrase in suppressed_phrases):
+            return False
+            
         return True
+
 
 
 def _get_uvicorn_log_config():
@@ -104,7 +112,11 @@ async def _enqueue_url(url: str):
         queue = state.queue
 
     existing_status = db.get_status(url)
-    if existing_status == "downloading" or db.is_done(url):
+    if existing_status == "downloading":
+        return {"status": "already_exists", "url": url}
+    if server.download_worker._should_skip_existing(url, db, CONFIG):
+        if db.has_existing_file(url):
+            db.update_status(url, "completed")
         return {"status": "already_exists", "url": url}
     if existing_status == "queued" and _queue_has_url(queue, url):
         return {"status": "already_exists", "url": url}
@@ -303,11 +315,139 @@ def _try_get_title(url: str, fetch: bool = False) -> str | None:
         print(f"[SYSTEM] Error occurred while trying to get title: {e}")
         return None
 
+def _queue_get_titles():
+    """Fetch titles for all entries in the queue."""
+    from server.select import _fetch_titles_in_parallel
+
+    queued = db.get_queued()
+    if not queued:
+        print("[SYSTEM] Queue is empty.")
+        return
+
+    print(f"[SYSTEM] Fetching titles for {len(queued)} queued items:")
+    titles = _fetch_titles_in_parallel(
+        queued,
+        title_fetcher=lambda url: _try_get_title(url, fetch=True),
+    )
+    for url, title in zip(queued, titles):
+        print(f" - {url}: {title if title else 'Title not found'}")
+
+def _list_not_done_entries():
+    """Get all database entries that are not marked as done and print them."""
+    not_done = db.get_not_done()
+    if not not_done:
+        print("No entries found that are not marked as done.")
+        return
+    print(f"Entries not marked as done ({len(not_done)}):")
+    get_titles = []
+    for entry in not_done:
+        if len(entry) == 43:
+            get_titles.append(entry)
+    if get_titles:
+        print("\nFetching titles for entries not marked as done:")
+
+        titles = _fetch_titles_in_parallel(
+            get_titles,
+            title_fetcher=lambda url: _try_get_title(url, fetch=True),
+        )
+        for url, title in zip(get_titles, titles):
+            status = db.get_status(url)
+            print(
+                f" - {url.removeprefix('https://www.youtube.com/watch?v=')}: "
+                f"{status:>10} {title if title else 'Title not found'}"
+            )
+
+def _reenqueue_not_done_entries():
+    """Displays all database entries that are not marked as done asks for user input for which entries to re-enqueue.
+    Accepts:
+    - Single index (e.g., 3)
+    - Comma-separated indices (e.g., 1,3,5)
+    - Range of indices (e.g., 2-4)
+    - Video Title (e.g., "My Video Title")
+    - url (e.g., "https://www.youtube.com/watch?v=VIDEO_ID")
+    -url extension (e.g., "VIDEO_ID")
+    - "all" to re-enqueue all entries
+    """
+    not_done = db.get_not_done()
+    if not not_done:
+        print("[SYSTEM] No entries found that are not marked as done.")
+        return
+
+    print(f"[SYSTEM] Entries not marked as done ({len(not_done)}):")
+    titles = _fetch_titles_in_parallel(
+        not_done,
+        title_fetcher=lambda url: _try_get_title(url, fetch=True),
+    )
+    for idx, (url, title) in enumerate(zip(not_done, titles)):
+        status = db.get_status(url)
+        print(
+            f"{str(idx):>3}: {url.removeprefix('https://www.youtube.com/watch?v=')}: "
+            f"{status:>10} {title if title else 'Title not found'}"
+        )
+
+    user_input = input(
+        "\nEnter indices (comma-separated), ranges (e.g., 1-3), titles, URLs, or 'all' to re-enqueue: "
+    ).strip()
+
+    if user_input.lower() == "all":
+        urls_to_reenqueue = not_done
+    elif user_input == "":
+        print("[SYSTEM] No input provided; no entries will be re-enqueued.")
+        return
+    elif user_input.lower() == "failed":
+        urls_to_reenqueue = [
+            url for url in not_done if db.get_status(url) == "failed"
+        ]
+    elif user_input.lower() == "removed":
+        urls_to_reenqueue = [
+            url for url in not_done if db.get_status(url) == "removed"
+        ]
+    elif user_input.lower() == "timeout":
+        urls_to_reenqueue = [
+            url for url in not_done if db.get_status(url) == "timeout"
+        ]
+    elif user_input.lower() == "error":
+        urls_to_reenqueue = [
+            url for url in not_done if db.get_status(url) == "error"
+        ]
+    else:
+        urls_to_reenqueue = set()
+        parts = [p.strip() for p in user_input.split(",") if p.strip()]
+        for part in parts:
+            part = part.strip()
+            if "-" in part:
+                try:
+                    start, end = map(int, part.split("-"))
+                    urls_to_reenqueue.update(not_done[start:end + 1])
+                except (ValueError, IndexError):
+                    print(f"[SYSTEM] Invalid range: {part}")
+            elif part.isdigit():
+                try:
+                    index = int(part)
+                    urls_to_reenqueue.add(not_done[index])
+                except IndexError:
+                    print(f"[SYSTEM] Invalid index: {part}")
+            else:
+                # Match by title or URL
+                matched_urls = [
+                    url for url, title in zip(not_done, titles)
+                    if (title is not None and part.lower() in title.lower())
+                    or part in url
+                ]
+                if matched_urls:
+                    urls_to_reenqueue.update(matched_urls)
+                else:
+                    print(f"[SYSTEM] No match found for: {part}")
+
+    for url in urls_to_reenqueue:
+        asyncio.run(_enqueue_url(url))
+
 def _edit_queue():
     """Accept a few simple commands to edit the queue.
     Currently accepted commands:
     - remove <url / index>: Remove a URL from the queue by its URL or index.
     - move <url / index> <new_index>: Move a URL to a new position in the queue.
+    - add <url>: Add a new URL to the queue.
     - exit: Exit the queue editor.
     """
     curr_queue = db.get_queued()
@@ -319,9 +459,9 @@ def _edit_queue():
         print("\nCurrent queue:")
         for idx, url in enumerate(curr_queue):
             title = _try_get_title(url, fetch=False)
-            print(f"{idx}: {url} - {title if title else 'Title not found'}")
+            print(f"{str(idx):>3}: {url.removeprefix('https://www.youtube.com/watch?v=')} - {title if title else '?'}")
         
-        command = input("\nEnter command (remove <url/index>, move <url/index> <new_index>, exit): ").strip()
+        command = input("\nEnter command (remove <url/index>, move <url/index> <new_index>, add <url>, exit): ").strip()
         if command.lower() == "exit":
             break
         
@@ -349,7 +489,7 @@ def _edit_queue():
 
             if url_to_remove is not None:
                 confirmation = input(
-                    f"[SYSTEM] Remove {url_to_remove} from the queue? [y/N]: "
+                    f"[SYSTEM] Remove {url_to_remove.removeprefix('https://www.youtube.com/watch?v=')} - {_try_get_title(url_to_remove, fetch=False)} from the queue? [y/N]: "
                 ).strip().lower()
                 if confirmation in ("y", "yes"):
                     db.remove_from_queue(url_to_remove)
@@ -371,6 +511,15 @@ def _edit_queue():
                     print("[SYSTEM] Invalid index or new index.")
             except ValueError:
                 print("[SYSTEM] Invalid indices provided.")
+        
+        elif action == "add":
+            url_to_add = target
+            if url_to_add in curr_queue:
+                print("[SYSTEM] URL already in the queue.")
+            else:
+                db.add_video(url_to_add, "queued")
+                curr_queue.append(url_to_add)
+                print(f"[SYSTEM] Added {url_to_add} to the queue.")
         
         else:
             print("[SYSTEM] Unknown command.")
@@ -423,13 +572,60 @@ def _parse_args(argv=None):
         action="store_true",
         help="Edit the download queue and exit.",
     )
-
+    
+    parser.add_argument(
+        "--get_titles",
+        "-gt",
+        action="store_true",
+        help="Fetch and display titles for all entries in the queue and exit.",
+    )
+    
+    parser.add_argument(
+        "--db_not_done",
+        action="store_true",
+        help="List all database entries that are not marked as done and exit.",
+    )
+    
+    parser.add_argument(
+        "--reenqueue_not_done",
+        action="store_true",
+        help="Re-enqueue database entries that are not marked as done and exit.",
+    )
+    
+    parser.add_argument(
+        "--no-server",
+        action="store_true",
+        help="Do not start the FastAPI server. Only download queued videos, then exit.",
+    )
+    parser.add_argument(
+        "--skip_existings",
+        action="store_true",
+        help="Skip videos with an existing database-recorded output file, overriding skip_existing in config.",
+    )
+    parser.add_argument(
+        "--overwrite_existing",
+        action="store_true",
+        help="Reprocess existing videos and overwrite matching output files, overriding skip_existing and overwrite_existing in config.",
+    )
+    parser.add_argument(
+        "--no_override_existing",
+        action="store_true",
+        help="Do not overwrite matching output files; append a numeric suffix instead, overriding overwrite_existing in config.",
+    )
 
     args = parser.parse_args(argv)
     if args.shutdown_on_idle is not None and args.shutdown_on_idle <= 0:
         parser.error("--shutdown_on_idle must be greater than zero")
+    if args.skip_existings and args.overwrite_existing:
+        parser.error("--skip_existings and --overwrite_existing cannot be used together")
+    if args.overwrite_existing and args.no_override_existing:
+        parser.error("--overwrite_existing and --no_override_existing cannot be used together")
 
     args.queue_fetch = args.queue_mode == "fetch"
+    if args.get_titles and args.queue:
+        _queue_get_titles()
+        sys.exit(0)
+
     if args.queue:
         # display queue and exit
         try:
@@ -463,7 +659,68 @@ def _parse_args(argv=None):
         _edit_queue()
         sys.exit()
 
+    if args.get_titles:
+        _queue_get_titles()
+        sys.exit()
+
+    if args.db_not_done:
+        _list_not_done_entries()
+        sys.exit()
+
+    if args.reenqueue_not_done:
+        _reenqueue_not_done_entries()
+        sys.exit()
+
     return args
+
+
+def _apply_existing_cli_options(args):
+    if args.skip_existings:
+        CONFIG["skip_existing"] = True
+    elif args.overwrite_existing:
+        CONFIG["skip_existing"] = False
+        CONFIG["overwrite_existing"] = True
+
+    if args.no_override_existing:
+        CONFIG["overwrite_existing"] = False
+
+
+async def _run_without_server():
+    """Download the persisted queue without starting the FastAPI server."""
+    db.reset_interrupted()
+    queued = db.get_queued()
+    if not queued:
+        print("[SYSTEM] Queue is empty.")
+        return
+
+    queue = asyncio.Queue()
+    state.queue = queue
+    state.loop = asyncio.get_running_loop()
+    for url in queued:
+        queue.put_nowait(url)
+
+    print(f"[SYSTEM] Downloading {len(queued)} queued video(s) without starting the server.")
+    worker_task = asyncio.create_task(
+        queue_manager.worker(queue, wait_for_extension=False)
+    )
+    join_task = asyncio.create_task(queue.join())
+    try:
+        done, _ = await asyncio.wait(
+            (worker_task, join_task),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if worker_task in done:
+            worker_task.result()
+            if not join_task.done():
+                raise RuntimeError("Download worker stopped before the queue was drained.")
+        await join_task
+    finally:
+        join_task.cancel()
+        worker_task.cancel()
+        await asyncio.gather(join_task, worker_task, return_exceptions=True)
+
+    print("[SYSTEM] Queued downloads finished.")
+
 
 def _list_failed_entries():
     """Get all failed entries from the database and print them."""
@@ -739,7 +996,7 @@ async def extension_websocket(websocket: WebSocket):
     await websocket.accept()
     await register_extension(websocket)
 
-    print("[WebSocket] Extension connected")
+    print(f"{MARKER_WEB_S}Extension connected")
 
     try:
         while True:
@@ -761,16 +1018,20 @@ async def extension_websocket(websocket: WebSocket):
                         })
 
             elif message.get("action") == "pong":
-                print("[WebSocket] Extension alive")
+                print(f"{MARKER_WEB_S}Extension alive")
 
     except WebSocketDisconnect:
-        print("[WebSocket] Extension disconnected")
+        print(f"{MARKER_WEB_S}Extension disconnected")
 
     finally:
         await unregister_extension(websocket)
 
 if __name__ == "__main__":
     args = _parse_args()
+    _apply_existing_cli_options(args)
+    if args.no_server:
+        asyncio.run(_run_without_server())
+        sys.exit(0)
     _configure_shutdown_on_idle()
     signal.signal(signal.SIGINT, _shutdown_handler)
     signal.signal(signal.SIGTERM, _shutdown_handler)

@@ -123,7 +123,7 @@ class TestAppNano(unittest.TestCase):
     def test_try_get_title_uses_cached_title_lookup(self):
         url = 'https://www.youtube.com/watch?v=abcdefghijk'
         with patch(
-            'server.download_worker._load_title_from_databank',
+            'server.download_worker._load_title_from_database',
             return_value='Cached title',
         ) as load_title:
             title = app_nano._try_get_title(url)
@@ -134,7 +134,7 @@ class TestAppNano(unittest.TestCase):
     def test_try_get_title_logs_expected_cache_errors(self):
         url = 'https://www.youtube.com/watch?v=abcdefghijk'
         with patch(
-            'server.download_worker._load_title_from_databank',
+            'server.download_worker._load_title_from_database',
             side_effect=ValueError('invalid cached data'),
         ), patch('builtins.print') as log:
             title = app_nano._try_get_title(url)
@@ -147,13 +147,13 @@ class TestAppNano(unittest.TestCase):
     def test_try_get_title_fetches_and_caches_missing_title(self):
         url = 'https://www.youtube.com/watch?v=abcdefghijk'
         with patch(
-            'server.download_worker._load_title_from_databank',
+            'server.download_worker._load_title_from_database',
             return_value=None,
         ), patch(
             'server.download_worker._fetch_video_title',
             return_value='Fetched title',
         ) as fetch_title, patch(
-            'server.download_worker._write_title_to_databank',
+            'server.download_worker._write_title_to_database',
         ) as write_title, patch('builtins.print'):
             title = app_nano._try_get_title(url, fetch=True)
 
@@ -164,13 +164,13 @@ class TestAppNano(unittest.TestCase):
     def test_try_get_title_returns_none_when_fetch_falls_back_to_url(self):
         url = 'https://www.youtube.com/watch?v=abcdefghijk'
         with patch(
-            'server.download_worker._load_title_from_databank',
+            'server.download_worker._load_title_from_database',
             return_value=None,
         ), patch(
             'server.download_worker._fetch_video_title',
             return_value=url,
         ), patch(
-            'server.download_worker._write_title_to_databank',
+            'server.download_worker._write_title_to_database',
         ) as write_title, patch('builtins.print'):
             title = app_nano._try_get_title(url, fetch=True)
 
@@ -194,6 +194,237 @@ class TestAppNano(unittest.TestCase):
             app_nano._parse_args(['--queue', 'fetch'])
 
         get_title.assert_called_once_with(url, fetch=True)
+
+    def test_no_server_argument_is_parsed(self):
+        args = app_nano._parse_args(['--no-server'])
+
+        self.assertTrue(args.no_server)
+
+    def test_existing_file_cli_flags_override_config(self):
+        cases = (
+            (
+                ['--skip_existings'],
+                {'skip_existing': False, 'overwrite_existing': True},
+                {'skip_existing': True, 'overwrite_existing': True},
+            ),
+            (
+                ['--overwrite_existing'],
+                {'skip_existing': True, 'overwrite_existing': False},
+                {'skip_existing': False, 'overwrite_existing': True},
+            ),
+            (
+                ['--no_override_existing'],
+                {'skip_existing': False, 'overwrite_existing': True},
+                {'skip_existing': False, 'overwrite_existing': False},
+            ),
+        )
+        for argv, initial, expected in cases:
+            with self.subTest(argv=argv), patch.dict(
+                app_nano.CONFIG, initial, clear=False
+            ):
+                args = app_nano._parse_args(argv)
+                app_nano._apply_existing_cli_options(args)
+                self.assertEqual(
+                    {
+                        "skip_existing": app_nano.CONFIG["skip_existing"],
+                        "overwrite_existing": app_nano.CONFIG["overwrite_existing"],
+                    },
+                    expected,
+                )
+
+    def test_no_server_downloads_persisted_queue_without_extension_wait(self):
+        urls = ['video-1', 'video-2']
+        worker_calls = []
+
+        async def worker(queue, wait_for_extension):
+            worker_calls.append(wait_for_extension)
+            while not queue.empty():
+                queue.get_nowait()
+                queue.task_done()
+
+        with patch.object(app_nano.db, 'reset_interrupted') as reset_interrupted, \
+                patch.object(app_nano.db, 'get_queued', return_value=urls), \
+                patch.object(app_nano.queue_manager, 'worker', side_effect=worker):
+            asyncio.run(app_nano._run_without_server())
+
+        reset_interrupted.assert_called_once_with()
+        self.assertEqual(worker_calls, [False])
+        self.assertEqual(app_nano.state.queue.qsize(), 0)
+
+    def test_no_server_does_not_start_worker_for_empty_queue(self):
+        with patch.object(app_nano.db, 'reset_interrupted') as reset_interrupted, \
+                patch.object(app_nano.db, 'get_queued', return_value=[]), \
+                patch.object(app_nano.queue_manager, 'worker') as worker:
+            asyncio.run(app_nano._run_without_server())
+
+        reset_interrupted.assert_called_once_with()
+        worker.assert_not_called()
+
+    def test_get_titles_takes_precedence_when_combined_with_queue(self):
+        for argv in (['-q', '-gt'], ['-gt', '-q']):
+            with self.subTest(argv=argv), \
+                    patch('app_nano._queue_get_titles') as get_titles, \
+                    patch.object(app_nano.db, 'get_queued') as get_queued:
+                with self.assertRaises(SystemExit):
+                    app_nano._parse_args(argv)
+
+            get_titles.assert_called_once_with()
+            get_queued.assert_not_called()
+
+    def test_queue_get_titles_uses_parallel_fetcher(self):
+        urls = ['video-1', 'video-2']
+        titles = {'video-1': 'Title 1', 'video-2': None}
+        from server.select import _fetch_titles_in_parallel
+
+        with patch.object(app_nano.db, 'get_queued', return_value=urls), \
+                patch(
+                    'server.select._fetch_titles_in_parallel',
+                    wraps=_fetch_titles_in_parallel,
+                ) as fetch_titles, \
+                patch(
+                    'app_nano._try_get_title',
+                    side_effect=lambda url, fetch: titles[url],
+                ) as get_title, \
+                patch('server.select._tqdm', side_effect=lambda futures, **_kwargs: futures), \
+                patch('builtins.print') as print_output:
+            app_nano._queue_get_titles()
+
+        fetch_titles.assert_called_once()
+        self.assertEqual(fetch_titles.call_args.args[0], urls)
+        get_title.assert_has_calls(
+            [
+                unittest.mock.call('video-1', fetch=True),
+                unittest.mock.call('video-2', fetch=True),
+            ],
+            any_order=True,
+        )
+        print_output.assert_any_call(' - video-1: Title 1')
+        print_output.assert_any_call(' - video-2: Title not found')
+
+    def test_list_not_done_entries_uses_parallel_title_fetcher(self):
+        urls = [
+            'https://www.youtube.com/watch?v=abcdefghijk',
+            'https://www.youtube.com/watch?v=lmnopqrstuv',
+        ]
+        titles = {urls[0]: 'Title 1', urls[1]: None}
+        from server.select import _fetch_titles_in_parallel
+
+        statuses = {urls[0]: 'queued', urls[1]: 'failed'}
+        with patch.object(app_nano.db, 'get_not_done', return_value=urls), \
+                patch.object(
+                    app_nano.db,
+                    'get_status',
+                    side_effect=lambda url: statuses[url],
+                ), \
+                patch(
+                    'app_nano._fetch_titles_in_parallel',
+                    wraps=_fetch_titles_in_parallel,
+                ) as fetch_titles, \
+                patch(
+                    'app_nano._try_get_title',
+                    side_effect=lambda url, fetch: titles[url],
+                ) as get_title, \
+                patch('server.select._tqdm', side_effect=lambda futures, **_kwargs: futures), \
+                patch('builtins.print') as print_output:
+            app_nano._list_not_done_entries()
+
+        fetch_titles.assert_called_once()
+        self.assertEqual(fetch_titles.call_args.args[0], urls)
+        get_title.assert_has_calls(
+            [
+                unittest.mock.call(urls[0], fetch=True),
+                unittest.mock.call(urls[1], fetch=True),
+            ],
+            any_order=True,
+        )
+        print_output.assert_any_call(
+            f" - {urls[0].removeprefix('https://www.youtube.com/watch?v=')}: {'queued':>10} Title 1"
+        )
+        print_output.assert_any_call(
+            f" - {urls[1].removeprefix('https://www.youtube.com/watch?v=')}: {'failed':>10} Title not found"
+        )
+
+    def test_reenqueue_search_handles_missing_titles_and_matches_url(self):
+        urls = [
+            'https://www.youtube.com/watch?v=abcdefghijk',
+            'https://www.youtube.com/watch?v=lmnopqrstuv',
+        ]
+
+        with patch.object(app_nano.db, 'get_not_done', return_value=urls), \
+                patch.object(app_nano.db, 'get_status', return_value='failed'), \
+                patch(
+                    'app_nano._fetch_titles_in_parallel',
+                    return_value=[None, 'Known title'],
+                ), \
+                patch('builtins.input', return_value='abcdefghijk'), \
+                patch(
+                    'app_nano.asyncio.run',
+                    side_effect=lambda coroutine: coroutine.close(),
+                ), \
+                patch('app_nano._enqueue_url', new=AsyncMock()) as enqueue:
+            app_nano._reenqueue_not_done_entries()
+
+        enqueue.assert_called_once_with(urls[0])
+
+    def test_parallel_title_fetch_continues_after_fetch_failure(self):
+        from server.select import _fetch_titles_in_parallel
+
+        def fetch_title(url):
+            if url == 'bad':
+                raise RuntimeError('title unavailable')
+            if url == 'missing':
+                return None
+            return 'Found title'
+
+        with patch('server.select._tqdm', side_effect=lambda futures, **_kwargs: futures), \
+                patch('builtins.print') as print_output:
+            titles = _fetch_titles_in_parallel(
+                ['bad', 'missing', 'found'],
+                title_fetcher=fetch_title,
+            )
+
+        self.assertEqual(titles, [None, None, 'Found title'])
+        print_output.assert_called_once_with(
+            '[SELECT] Failed to fetch title for bad: title unavailable'
+        )
+
+    def test_title_fetch_timeout_kills_yt_dlp_and_returns_missing_title(self):
+        class HangingProcess:
+            def __init__(self):
+                self.returncode = None
+                self.finished = asyncio.Event()
+                self.killed = False
+
+            async def communicate(self):
+                await self.finished.wait()
+                return b'', b''
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+                self.finished.set()
+
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        process = HangingProcess()
+        with patch.object(
+            download_worker,
+            '_TITLE_FETCH_TIMEOUT_SECONDS',
+            0.01,
+        ), patch.object(
+            download_worker,
+            '_load_title_from_database',
+            return_value=None,
+        ), patch.object(
+            download_worker.asyncio,
+            'create_subprocess_exec',
+            new=AsyncMock(return_value=process),
+        ), patch('builtins.print'):
+            title = asyncio.run(
+                download_worker._fetch_video_title_async(url, conf_args=[])
+            )
+
+        self.assertEqual(title, url)
+        self.assertTrue(process.killed)
 
     def test_mark_successful_entries_watched_runs_entries_in_parallel(self):
         entries = ['video-1', 'video-2']
@@ -308,6 +539,23 @@ class TestRemoveOldFiles(unittest.TestCase):
             self.assertTrue((pathlib.Path(tmp_dir) / 'old' / old_file.name).exists())
             self.assertTrue(recent_file.exists())
 
+class TestDownloadWorkerProgress(unittest.TestCase):
+    def test_progress_bar_updates_are_capped_at_total(self):
+        class FakeProgressBar:
+            total = 10
+            n = 0
+
+            def update(self, amount):
+                self.n += amount
+
+        bar = FakeProgressBar()
+
+        download_worker._update_progress_bar(bar, 7)
+        download_worker._update_progress_bar(bar, 5)
+
+        self.assertEqual(bar.n, bar.total)
+
+
 class TestDownloadWorkerAsync(unittest.IsolatedAsyncioTestCase):
     async def test_ffmpeg_progress_runner_updates_time_based_progress(self):
         class FakeProgressBar:
@@ -343,7 +591,7 @@ class TestDownloadWorkerAsync(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result, (0, "", False))
         self.assertEqual(FakeProgressBar.instance.total, 10)
-        self.assertEqual(FakeProgressBar.instance.n, 5)
+        self.assertEqual(FakeProgressBar.instance.n, 10)
 
     def test_remove_emojis_preserves_text_and_normalizes_spacing(self):
         cleaned = download_worker._remove_emojis(

@@ -27,14 +27,17 @@ async def heartbeat(queue: asyncio.Queue):
             await asyncio.sleep(HEARTBEAT_INTERVAL)
 
 
-async def worker(queue: asyncio.Queue):
+async def worker(queue: asyncio.Queue, wait_for_extension: bool = True):
     print("[WORKER]  Starting worker")
-    # Keep the ASGI server available to accept the extension websocket during this wait.
-    print("[WORKER]  Waiting up to 10 seconds for the browser extension...")
-    if await state.wait_for_extension(EXTENSION_CONNECT_TIMEOUT_SECONDS):
-        print("[WORKER]  Browser extension connected; starting queue processing.")
+    if wait_for_extension:
+        # Keep the ASGI server available to accept the extension websocket during this wait.
+        print("[WORKER]  Waiting up to 10 seconds for the browser extension...")
+        if await state.wait_for_extension(EXTENSION_CONNECT_TIMEOUT_SECONDS):
+            print("[WORKER]  Browser extension connected; starting queue processing.")
+        else:
+            print("[WORKER]  Browser extension did not connect within 10 seconds; continuing.")
     else:
-        print("[WORKER]  Browser extension did not connect within 10 seconds; continuing.")
+        print("[WORKER]  Starting queue processing without waiting for the browser extension.")
 
     async def worker_loop():
         while True:
@@ -87,5 +90,8 @@ async def worker(queue: asyncio.Queue):
         )
         max_workers = 1
 
-    await asyncio.gather(*(worker_loop() for _ in range(max_workers)))
-    await heartbeat_task
+    try:
+        await asyncio.gather(*(worker_loop() for _ in range(max_workers)))
+    finally:
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
