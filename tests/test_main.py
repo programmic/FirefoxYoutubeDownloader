@@ -481,6 +481,28 @@ class TestQueueEditor(unittest.TestCase):
         remove.assert_not_called()
         self.assertEqual(user_input.call_count, 2)
 
+    def test_img_with_unmatched_title_does_not_crash_or_open_thumbnail(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch.object(app_nano.db, 'get_queued', return_value=[url]), \
+                patch('app_nano._try_get_title', return_value='Real title'), \
+                patch('builtins.input', side_effect=['img 0_Dummy', 'exit']), \
+                patch('app_nano.webbrowser.open') as open_thumbnail:
+            app_nano._edit_queue()
+
+        open_thumbnail.assert_not_called()
+
+    def test_img_matches_a_single_word_from_the_title(self):
+        url = 'https://www.youtube.com/watch?v=abcdefghijk'
+        with patch.object(app_nano.db, 'get_queued', return_value=[url]), \
+                patch('app_nano._try_get_title', return_value='A Real Dummy Title'), \
+                patch('builtins.input', side_effect=['img 0_Dummy', 'exit']), \
+                patch('app_nano.webbrowser.open') as open_thumbnail:
+            app_nano._edit_queue()
+
+        open_thumbnail.assert_called_once_with(
+            'https://img.youtube.com/vi/abcdefghijk/maxresdefault.jpg'
+        )
+
 
 class TestRemoveOldFiles(unittest.TestCase):
     def test_parse_age_string_returns_seconds(self):

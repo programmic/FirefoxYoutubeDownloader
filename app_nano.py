@@ -1,7 +1,10 @@
 import asyncio
 import copy
+from difflib import SequenceMatcher
 import logging
+import re
 from contextlib import asynccontextmanager
+from typing import Optional
 from fastapi import FastAPI, Request
 from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -20,6 +23,7 @@ import signal
 import sys
 import hmac
 import uuid
+import webbrowser
 
 import server.state as state
 import server.download_worker
@@ -442,42 +446,206 @@ def _reenqueue_not_done_entries():
     for url in urls_to_reenqueue:
         asyncio.run(_enqueue_url(url))
 
+def _try_get_description(url: str) -> str | None:
+    """Return the cached description, optionally fetching and caching a missing description."""
+    try:
+        auth_args = server.download_worker._build_ytdlp_auth_args(CONFIG)
+        return server.download_worker._try_get_description(url, auth_args)
+    except (AttributeError, OSError, TypeError, ValueError) as e:
+        print(f"[SYSTEM] Error occurred while trying to get description: {e}")
+        return None
+
+def _try_get_channel(url: str) -> str | None:
+    """Return the cached channel name, optionally fetching and caching a missing channel name."""
+    try:
+        auth_args = server.download_worker._build_ytdlp_auth_args(CONFIG)
+        return server.download_worker._try_get_channel_name(url, auth_args)
+    except (AttributeError, OSError, TypeError, ValueError) as e:
+        print(f"[SYSTEM] Error occurred while trying to get channel: {e}")
+        return None
+
+def _try_get_subscriber_count(url: str) -> int | None:
+    """Return the cached subscriber count, optionally fetching and caching a missing subscriber count."""
+    try:
+        auth_args = server.download_worker._build_ytdlp_auth_args(CONFIG)
+        return server.download_worker._try_get_subscriber_count(url, auth_args)
+    except (AttributeError, OSError, TypeError, ValueError) as e:
+        print(f"[SYSTEM] Error occurred while trying to get subscriber count: {e}")
+        return None
+
 def _edit_queue():
     """Accept a few simple commands to edit the queue.
     Currently accepted commands:
     - remove <url / index>: Remove a URL from the queue by its URL or index.
     - move <url / index> <new_index>: Move a URL to a new position in the queue.
     - add <url>: Add a new URL to the queue.
+    - img <index>: Open the thumbnail image for the video at the specified index in the default web browser.
+    - qinfo <index>: Display quick information (title and status) about the video at the specified index.
+    - info <index>: Display detailed information about the video at the specified index.
+    - queue: Forces display of the current queue.
     - exit: Exit the queue editor.
     """
+    
+    __ONE_WORD_COMMANDS = {"exit", "help", "queue", "list", "q"}
+    
+    def __print_queue():
+        print("\nCurrent queue:")
+        for idx, url in enumerate(curr_queue):
+            title = _try_get_title(url, fetch=False)
+            print(f"{str(idx):>3}: {url.removeprefix('https://www.youtube.com/watch?v=')} - {title if title else '?'}")
+            
+    def _find_queue_match_index(index_ref: int, title_ref: str, opt_search_width: Optional[int] = 7, opt_min_similarity: Optional[float] = 0.6) -> int | None:
+        """Find the closest entry int the queue matching title words near the reference index.
+        Returns None if no match is found.
+        Designed to let the user enter one or more title words and a reference point.
+        Args:
+            index_ref (int): The reference index to start searching from.
+            title_ref (str): The reference title to match against.
+            opt_search_width (int, optional): The number of entries to search before and after the reference index. Defaults to 7.
+            opt_min_similarity (float, optional): The minimum similarity ratio to consider a match. Defaults to 0.6.
+        Returns:
+            int | None: The index of the closest match in the queue, or None if no match is found."""
+        
+        if not curr_queue:
+            return None
+
+        # Define search boundaries
+        if opt_search_width is None:
+            start = 0
+            end = len(curr_queue)
+        else:
+            start = max(0, index_ref - opt_search_width)
+            end = min(len(curr_queue), index_ref + opt_search_width + 1)
+
+        title_ref = title_ref.casefold().strip()
+        title_ref_words = set(re.findall(r"\w+", title_ref))
+
+        best_match_index = None
+        best_match_score = 0.0
+
+        for i in range(start, end):
+            candidate = (_try_get_title(curr_queue[i], fetch=False) or "").casefold().strip()
+            candidate_words = set(re.findall(r"\w+", candidate))
+            if title_ref_words and title_ref_words.issubset(candidate_words):
+                score = 1.0
+            else:
+                score = SequenceMatcher(None, title_ref, candidate).ratio()
+            if score > best_match_score:
+                best_match_score = score
+                best_match_index = i
+                
+        MIN_SIMILARITY = opt_min_similarity
+
+        if best_match_score < MIN_SIMILARITY:
+            return None
+
+        return best_match_index
+        
+    def _resolve_index(target: str) -> int | None:
+        """Resolve a queue index, optionally using reference title search.
+
+        Supported formats:
+            10       -> Direct queue index.
+            10-Firefly -> Fuzzy title search around index 10.
+        """
+        if not target:
+            return None
+
+
+        # Reference search: <index>-<title>
+        if "-" in target:
+            index_part, title_part = target.split("-", 1)
+
+            if index_part.isdigit() and title_part.strip():
+                index_ref = int(index_part)
+
+                if not 0 <= index_ref < len(curr_queue):
+                    print("[SYSTEM] Invalid reference index.")
+                    return None
+
+                match_index = _find_queue_match_index(
+                    index_ref=index_ref,
+                    title_ref=title_part
+                )
+
+                if match_index is None:
+                    print(
+                        f"[SYSTEM] No matching title found for '{title_part}' "
+                        f"near index {index_ref}."
+                    )
+                    return None
+
+                print(
+                    f"[SYSTEM] Reference search matched index {match_index}: "
+                    f"{_try_get_title(curr_queue[match_index], fetch=False)}"
+                )
+
+                return match_index
+
+        # Regular direct index
+        try:
+            index = int(target)
+            if 0 <= index < len(curr_queue):
+                return index
+        except ValueError:
+            pass
+
+        print("[SYSTEM] Invalid index.")
+        return None
+
     curr_queue = db.get_queued()
     if not curr_queue:
         print("[SYSTEM] Queue is empty.")
         return
     
+    print_queue: bool = True
+    
     while True:
-        print("\nCurrent queue:")
-        for idx, url in enumerate(curr_queue):
-            title = _try_get_title(url, fetch=False)
-            print(f"{str(idx):>3}: {url.removeprefix('https://www.youtube.com/watch?v=')} - {title if title else '?'}")
-        
-        command = input("\nEnter command (remove <url/index>, move <url/index> <new_index>, add <url>, exit): ").strip()
-        if command.lower() == "exit":
-            break
-        
-        parts = command.split()
-        if len(parts) < 2:
+        __print_queue() if print_queue else None
+        print_queue = True
+
+        command = input(
+            "\nEnter command (remove <url/index>, move <url/index> <new_index>, add <url>, qinfo <index>, info <index>, img <index>, exit): "
+        ).strip()
+
+        if not command:
             print("[SYSTEM] Invalid command. Please provide a valid command.")
             continue
-        
+
+        parts = command.split(maxsplit=2)
         action = parts[0].lower()
-        target = parts[1]
+
+        if action == "exit" and len(parts) == 1:
+            break
+
+        if action == "help" and len(parts) == 1:
+            print("[SYSTEM] Available commands:",
+                " - remove <url/index>: Remove a URL from the queue by its URL or index.",
+                " - move <url/index> <new_index>: Move a URL to a new position in the queue.",
+                " - add <url>: Add a new URL to the queue.",
+                " - img <index>: Open the thumbnail image for the video at the specified index.",
+                " - qinfo <index>: Display quick information about the video.",
+                " - info <index>: Display detailed information about the video.",
+                " - queue: Forces display of the current queue.",
+                " - help: Display this help message.",
+                " - exit: Exit the queue editor.",
+                "",
+                "Fuzzy title search: You can use <index>-<title> to search for a title near a specific index. For example, '10-Firefly' will search for titles containing 'Firefly' near index 10.",
+                sep="\n")
+            print_queue = False
+            continue
+
+        if action not in __ONE_WORD_COMMANDS and len(parts) < 2:
+            print("[SYSTEM] Invalid command. Please provide a valid command.")
+            continue
+
+        target = parts[1] if len(parts) >= 2 else None
         
         if action == "remove":
             url_to_remove = None
             try:
-                index = int(target)
-                if 0 <= index < len(curr_queue):
+                index = _resolve_index(target)
+                if index is not None and 0 <= index < len(curr_queue):
                     url_to_remove = curr_queue[index]
                 else:
                     print("[SYSTEM] Invalid index.")
@@ -498,11 +666,45 @@ def _edit_queue():
                 else:
                     print("[SYSTEM] Removal cancelled.")
         
+        elif action == "thumbnail" or action == "thumb" or action == "img":
+            # fetch thumbnail and open
+            try:
+                index = _resolve_index(target)
+                if index is not None and 0 <= index < len(curr_queue):
+                    url_to_thumb = curr_queue[index]
+                    thumbnail_url = f"https://img.youtube.com/vi/{url_to_thumb.removeprefix('https://www.youtube.com/watch?v=')}/maxresdefault.jpg"
+                    print(f"[SYSTEM] Opening thumbnail for {url_to_thumb}: {thumbnail_url}")
+                    webbrowser.open(thumbnail_url)
+                    print_queue = False
+            except ValueError:
+                print("[SYSTEM] Invalid index provided for thumbnail command.")
+
+        
+        elif action in ("qinfo","info", "meta", "details", "detail", "metadata"):
+            try:
+                index = _resolve_index(target)
+                if index is not None and 0 <= index < len(curr_queue):
+                    url_to_info = curr_queue[index]
+                    title = _try_get_title(url_to_info, fetch=True)
+                    status = db.get_status(url_to_info)
+                    
+                    print(f"[SYSTEM] Info for {url_to_info}:")
+                    print(f" - Title: {title if title else 'Title not found'}")
+                    print(f" - Status: {status}")
+                    if not action == "qinfo": # qinfo == quickinfo, don't fetch more details
+                        channel = _try_get_channel(url_to_info)
+                        subs = _try_get_subscriber_count(url_to_info)
+                        print(f" - Channel: {channel if channel else 'Channel not found'}")
+                        print(f" - Subscribers: {subs if subs else 'Subscribers not found'}")
+                    print_queue = False
+            except ValueError:
+                print("[SYSTEM] Invalid index provided for info command.")
+        
         elif action == "move" and len(parts) == 3:
             try:
-                index = int(target)
+                index = _resolve_index(target)
                 new_index = int(parts[2])
-                if 0 <= index < len(curr_queue) and 0 <= new_index < len(curr_queue):
+                if index is not None and 0 <= index < len(curr_queue) and 0 <= new_index < len(curr_queue):
                     url_to_move = curr_queue.pop(index)
                     curr_queue.insert(new_index, url_to_move)
                     db.update_queue_order(curr_queue)
@@ -520,6 +722,10 @@ def _edit_queue():
                 db.add_video(url_to_add, "queued")
                 curr_queue.append(url_to_add)
                 print(f"[SYSTEM] Added {url_to_add} to the queue.")
+        
+        elif action == "queue" or action == "list" or action == "q":
+            __print_queue()
+            print_queue = False
         
         else:
             print("[SYSTEM] Unknown command.")

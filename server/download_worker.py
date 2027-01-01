@@ -290,6 +290,70 @@ async def _get_video_resolution(video_path, ffprobe_path):
     return f"{width}x{height}"
 
 
+def _try_get_description(url, auth_args):
+    """Return the description of a video, or None if it can't be fetched."""
+    try:
+        import yt_dlp
+
+        ydl_opts = {
+            'quiet': True,
+            'no_warnings': False,
+            'cookies': auth_args,
+            'skip_download': True,
+            'extract_flat': True,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info_dict = ydl.extract_info(url, download=False)
+            return info_dict.get('description')
+
+    except Exception as e:
+        print(f"Failed to get description for {url}: {e}")
+        return None
+
+
+def _try_get_channel_name(url, auth_args):
+    """Return the channel name of a video, or None if it can't be fetched."""
+    try:
+        import yt_dlp
+
+        ydl_opts = {
+            'quiet': True,
+            'no_warnings': False,
+            'cookies': auth_args,
+            'skip_download': True,
+            'extract_flat': True,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info_dict = ydl.extract_info(url, download=False)
+            return info_dict.get('uploader')
+
+    except Exception as e:
+        print(f"Failed to get channel name for {url}: {e}")
+        return None
+
+def _try_get_subscriber_count(url, auth_args):
+    """Return the subscriber count of a channel, or None if it can't be fetched."""
+    try:
+        import yt_dlp
+
+        ydl_opts = {
+            'quiet': True,
+            'no_warnings': False,
+            'cookies': auth_args,
+            'skip_download': True,
+            'extract_flat': True,
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info_dict = ydl.extract_info(url, download=False)
+            return info_dict.get('channel_subscriber_count')
+
+    except Exception as e:
+        print(f"Failed to get subscriber count for {url}: {e}")
+        return None
+
 # ---------------------------------------------------------------------------
 # URL validation and name databank (S2, H8)
 # ---------------------------------------------------------------------------
